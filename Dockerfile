@@ -41,6 +41,8 @@ COPY compose.yaml /opt/yagapon-deploy/compose.yaml
 COPY deploy/remote-bootstrap.sh /opt/yagapon-deploy/remote-bootstrap.sh
 COPY deploy/remote-deploy.sh /opt/yagapon-deploy/remote-deploy.sh
 COPY deploy/rag-eval-control.sh /opt/yagapon-deploy/rag-eval-control.sh
+COPY deploy/recording-reprocessing-control.sh /opt/yagapon-deploy/recording-reprocessing-control.sh
+COPY deploy/recording-replay-control.sh /opt/yagapon-deploy/recording-replay-control.sh
 COPY docs/rag-eval-cases.yaml /opt/yagapon-deploy/rag-eval-cases.yaml
 COPY deploy/systemd/yagapon.service /opt/yagapon-deploy/yagapon.service
 
