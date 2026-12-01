@@ -654,16 +654,17 @@ def finalize_recording_replay(
     transcript: str,
     replay_job_id: str,
 ) -> int:
-    """Archive a successful replay transcript without changing its source.
+    """Archive a successful reprocessing transcript without changing its source.
 
     PCM, the receive timeline, and metadata remain available for any later
-    replay until an operator performs a separate explicit deletion outside this
-    automatic workflow.
+    reprocessing until an operator performs a separate explicit deletion
+    outside this automatic workflow. The function name and metadata keys are
+    retained for persisted-job compatibility.
     """
     expected_dir = (recording_root() / str(guild_id) / session_id).resolve()
     resolved_dir = session_dir.resolve()
     if resolved_dir != expected_dir:
-        raise ValueError("recording replay source is outside the recording archive")
+        raise ValueError("recording reprocessing source is outside the recording archive")
     metadata_path = resolved_dir / "metadata.json"
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     if str(metadata.get("status") or "") not in REPLAY_FINALIZATION_STATUSES:
@@ -686,7 +687,7 @@ def finalize_recording_replay(
         status="delivered_recording_retained",
     )
     if archived is None or not archived.is_file() or archived.stat().st_size <= 0:
-        raise RuntimeError("replay transcript could not be archived")
+        raise RuntimeError("reprocessed transcript could not be archived")
     metadata.update(
         {
             "status": "delivered_recording_retained",

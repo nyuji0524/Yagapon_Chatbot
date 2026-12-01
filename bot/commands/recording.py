@@ -1,4 +1,4 @@
-"""Operator commands for non-destructive archived recording tests."""
+"""Operator commands for non-destructive archived recording processing."""
 
 import asyncio
 
@@ -6,6 +6,7 @@ import discord
 
 from bot.authorization import require_guild_admin
 from bot.recording_replay import find_recording_artifact, list_recording_artifacts
+from bot.recording_reprocessing_contract import COMMAND_NAME, JOB_LABEL
 
 
 def _duration(seconds: int) -> str:
@@ -19,7 +20,7 @@ async def _require_operator(ctx, bot) -> bool:
         return False
     if not await bot.is_owner(ctx.author):
         await ctx.respond(
-            "録音の横断テストはBot所有者のみ実行できます。",
+            "保存録音の横断再処理はBot所有者のみ実行できます。",
             ephemeral=True,
         )
         return False
@@ -70,7 +71,7 @@ def register(bot):
             ephemeral=True,
         )
 
-    @group.command(name="list", description="再生できる長時間録音を確認する")
+    @group.command(name="list", description="再処理できる保存済み録音を確認する")
     @discord.default_permissions(administrator=True)
     async def recording_list(ctx: discord.ApplicationContext):
         if not await _require_operator(ctx, bot):
@@ -78,7 +79,7 @@ def register(bot):
         await ctx.defer(ephemeral=True)
         artifacts = await asyncio.to_thread(list_recording_artifacts)
         if not artifacts:
-            await ctx.followup.send("再生可能な録音または文字起こしはありません。", ephemeral=True)
+            await ctx.followup.send("再処理できる録音または文字起こしはありません。", ephemeral=True)
             return
         lines = []
         for item in artifacts[:15]:
@@ -107,7 +108,7 @@ def register(bot):
             ephemeral=True,
         )
 
-    @group.command(name="replay", description="/leave 相当の議事録生成を非破壊で再実行する")
+    @group.command(name=COMMAND_NAME, description="保存録音から議事録生成を非破壊で再実行する")
     @discord.default_permissions(administrator=True)
     @discord.option("session_id", description="/recording list に表示されたセッションID")
     @discord.option(
@@ -131,7 +132,7 @@ def register(bot):
         ],
         default="standard",
     )
-    async def recording_replay(
+    async def recording_reprocess(
         ctx: discord.ApplicationContext,
         session_id: str,
         retranscribe: bool = False,
@@ -161,7 +162,7 @@ def register(bot):
             )
         else:
             message = (
-                f"テスト議事録ジョブ `{job.id}` を開始しました。"
+                f"{JOB_LABEL} `{job.id}` を開始しました。"
                 "完了後にこのチャンネルへ議事録と生文字起こしを投稿します。"
             )
         await ctx.followup.send(message, ephemeral=True)

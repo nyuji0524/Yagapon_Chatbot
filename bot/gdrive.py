@@ -278,6 +278,12 @@ class DriveWriter:
         self.docs = build("docs", "v1", credentials=credentials, cache_discovery=False)
 
     def check_folder(self, folder_id: str) -> dict:
+        user = (
+            self.drive.about()
+            .get(fields="user(displayName,emailAddress)")
+            .execute(num_retries=3)
+            .get("user", {})
+        )
         folder = (
             self.drive.files()
             .get(
@@ -289,6 +295,10 @@ class DriveWriter:
         )
         return {
             "credential_source": self.credential_source,
+            "authenticated_account": {
+                "display_name": str(user.get("displayName") or ""),
+                "email": str(user.get("emailAddress") or ""),
+            },
             "folder": folder,
             "can_add_children": bool(folder.get("capabilities", {}).get("canAddChildren")),
         }

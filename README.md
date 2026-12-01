@@ -92,7 +92,7 @@ Discordの会話を学習し、RAG（検索拡張生成）で質問に回答。�
 | `/leave` | VCから退出（議事録生成） |
 | `/recording list` | 再生可能な保存録音・文字起こしを確認（Bot所有者のみ） |
 | `/recording minutes <session_id> [quality]` | 保存録音から議事録を作成。既定は低コスト、重要会議は専用Transcribeも選択可能 |
-| `/recording replay <session_id>` | `/leave` 相当の議事録生成を元データ非破壊で再実行 |
+| `/recording reprocess <session_id>` | 保存録音から議事録生成を元データ非破壊で再実行 |
 | `/member sync` | サーバーメンバーをロールから自動登録 |
 | `/member roles` | 役職・担当・学年のロールを分類 |
 | `/member register <name> [@user]` | 呼び名を設定 |
@@ -332,7 +332,7 @@ docker compose up --build
 
 プロセスが録音中に強制終了した場合、次回起動時に未完了セッションを`capture_interrupted`へ隔離し、元PCM/timelineを変更せず元VCへ再処理案内を通知する。通常の自動復旧キューには流さないため、途中までの音声が完全な会議として公開されることはない。
 
-`/recording replay`は、保存済み文字起こし、または障害復旧用に残っているPCMを使い、元の録音やオフセットを更新せずに長時間議事録を再生成する。保存済み文字起こしの再利用は完全性provenanceが確認できる場合だけ許可し、不明・不完全ならPCMからの明示的な再文字起こしを要求する。結果は実行先Discordチャンネルと、設定済みの場合はGoogle Driveへ出力する。テスト出力はKnowledgeに自動投稿しない。
+`/recording reprocess`は、保存済み文字起こし、または障害復旧用に残っているPCMを使い、元の録音やオフセットを更新せずに議事録を再生成する。保存済み文字起こしの再利用は完全性provenanceが確認できる場合だけ許可し、不明・不完全ならPCMからの明示的な再文字起こしを要求する。結果は実行先Discordチャンネルと、設定済みの場合はGoogle Driveへ出力する。再処理結果は通常の会議名で保存し、Knowledgeへの自動投稿は行わない。旧`replay-*`ジョブと保存済みチェックポイントは読み取り互換を維持する。
 
 `/leave`の最終文字起こしは既定10分を対話上限とする。上限に達しても録音を失敗扱いで削除せず、PCMと途中経過を保持して常駐の復旧ループへ引き継ぐ。プロセス停止時も全体60秒、音声保存40秒の単一deadline内で先に録音末尾をfsyncし、Dockerの90秒graceを超えて強制終了されないようにする。
 

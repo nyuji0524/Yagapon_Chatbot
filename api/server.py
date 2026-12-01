@@ -198,7 +198,7 @@ async def _lifespan(app: FastAPI):
         if operations is not None and hasattr(operations, "record_event"):
             try:
                 operations.record_event(
-                    "recording_replay",
+                    "recording_reprocessing",
                     "startup_reconcile",
                     "success",
                     details={

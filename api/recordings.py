@@ -1,4 +1,4 @@
-"""Authenticated inventory and replay controls for archived recordings."""
+"""Authenticated inventory and reprocessing controls for archived recordings."""
 
 import asyncio
 
@@ -11,11 +11,12 @@ from bot.recording_replay import (
     list_recording_artifacts,
     recording_artifact_is_replayable,
 )
+from bot.recording_reprocessing_contract import is_reprocessing_job_id
 
 router = APIRouter(dependencies=[Depends(require_api_token)])
 
 
-class ReplayRequest(BaseModel):
+class ReprocessRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     session_id: str = Field(min_length=1, max_length=120)
@@ -25,7 +26,7 @@ class ReplayRequest(BaseModel):
     retranscribe: bool = False
 
 
-class ReplayLongestRequest(BaseModel):
+class ReprocessLongestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     target_guild_name: str | None = Field(default=None, max_length=100)
@@ -34,7 +35,7 @@ class ReplayLongestRequest(BaseModel):
     retranscribe: bool = False
 
 
-def _target_guild(bot, payload: ReplayRequest):
+def _target_guild(bot, payload: ReprocessRequest):
     if payload.target_guild_id is not None:
         guild = bot.get_guild(payload.target_guild_id)
         if guild:
@@ -92,8 +93,16 @@ async def discord_guild_inventory(request: Request):
     return {"entries": entries, "total": len(entries)}
 
 
-@router.post("/admin/recordings/replay", status_code=status.HTTP_202_ACCEPTED)
-async def start_recording_replay(payload: ReplayRequest, request: Request):
+@router.post(
+    "/admin/recordings/replay",
+    status_code=status.HTTP_202_ACCEPTED,
+    include_in_schema=False,
+)
+@router.post("/admin/recordings/reprocess", status_code=status.HTTP_202_ACCEPTED)
+async def start_recording_reprocessing(
+    payload: ReprocessRequest,
+    request: Request,
+):
     bot = request.app.state.bot
     guild = _target_guild(bot, payload)
     channel = _target_channel(guild, payload.target_channel_id)
@@ -114,16 +123,21 @@ async def start_recording_replay(payload: ReplayRequest, request: Request):
     return job.public_dict()
 
 
-@router.post("/admin/recordings/replay-longest", status_code=status.HTTP_202_ACCEPTED)
-async def start_longest_recording_replay(
-    payload: ReplayLongestRequest,
+@router.post(
+    "/admin/recordings/replay-longest",
+    status_code=status.HTTP_202_ACCEPTED,
+    include_in_schema=False,
+)
+@router.post("/admin/recordings/reprocess-longest", status_code=status.HTTP_202_ACCEPTED)
+async def start_longest_recording_reprocessing(
+    payload: ReprocessLongestRequest,
     request: Request,
 ):
     bot = request.app.state.bot
     artifacts = await asyncio.to_thread(list_recording_artifacts)
     candidates = [
         item for item in artifacts
-        if not item.session_id.startswith("replay-")
+        if not is_reprocessing_job_id(item.session_id)
         and (item.raw_bytes > 0 if payload.retranscribe else item.transcript_bytes > 0)
         and recording_artifact_is_replayable(
             item,
@@ -133,7 +147,7 @@ async def start_longest_recording_replay(
     ]
     if not candidates:
         kind = "raw recording" if payload.retranscribe else "transcript"
-        raise HTTPException(status_code=404, detail=f"no replayable {kind} found")
+        raise HTTPException(status_code=404, detail=f"no reprocessable {kind} found")
     if payload.retranscribe:
         selected = max(
             candidates,
@@ -141,7 +155,7 @@ async def start_longest_recording_replay(
         )
     else:
         selected = max(candidates, key=lambda item: item.transcript_bytes)
-    guild = _target_guild(bot, ReplayRequest(
+    guild = _target_guild(bot, ReprocessRequest(
         session_id=selected.session_id,
         target_guild_id=payload.target_guild_id,
         target_guild_name=payload.target_guild_name,
@@ -158,9 +172,13 @@ async def start_longest_recording_replay(
     return job.public_dict()
 
 
-@router.get("/admin/recordings/replay/{job_id}")
-async def recording_replay_status(job_id: str, request: Request):
+@router.get(
+    "/admin/recordings/replay/{job_id}",
+    include_in_schema=False,
+)
+@router.get("/admin/recordings/reprocess/{job_id}")
+async def recording_reprocessing_status(job_id: str, request: Request):
     job = request.app.state.bot.recording_replays.get(job_id)
     if not job:
-        raise HTTPException(status_code=404, detail="replay job not found")
+        raise HTTPException(status_code=404, detail="recording reprocessing job not found")
     return job.public_dict()

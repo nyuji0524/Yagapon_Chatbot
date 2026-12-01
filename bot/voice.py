@@ -3471,7 +3471,7 @@ async def reconcile_stale_active_recordings(bot) -> None:
             "🚨 前回のボット停止時に録音が途中で中断したことを検出したぽん。"
             "受信済みのPCMとtimelineは削除せず保持しているぽん。"
             "不完全な内容は自動公開しないため、必要なら管理者が "
-            f"`/recording replay session_id:{candidate.session_dir.name} "
+            f"`/recording reprocess session_id:{candidate.session_dir.name} "
             "retranscribe:True review_only:True` で、外部公開せず保存済み範囲を"
             "確認用に再文字起こししてほしいぽん。"
         )

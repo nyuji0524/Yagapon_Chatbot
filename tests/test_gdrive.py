@@ -49,6 +49,32 @@ def test_drive_writer_requests_read_scope_for_configured_parent():
     assert set(requested_scopes) == {READONLY_SCOPE, DRIVE_FILE_SCOPE, DOCS_SCOPE}
 
 
+def test_drive_folder_diagnosis_reports_authenticated_account_and_write_capability():
+    writer = DriveWriter.__new__(DriveWriter)
+    writer.credential_source = "user-oauth-file"
+    writer.drive = MagicMock()
+    writer.drive.about().get.return_value = execute_result(
+        {"user": {"displayName": "中山悠志", "emailAddress": "user@example.com"}}
+    )
+    writer.drive.files().get.return_value = execute_result(
+        {
+            "id": "folder-1",
+            "name": "議事録",
+            "mimeType": "application/vnd.google-apps.folder",
+            "trashed": False,
+            "capabilities": {"canAddChildren": True},
+        }
+    )
+
+    result = writer.check_folder("folder-1")
+
+    assert result["authenticated_account"] == {
+        "display_name": "中山悠志",
+        "email": "user@example.com",
+    }
+    assert result["can_add_children"] is True
+
+
 def test_read_meeting_material_requires_configured_folder_scope(monkeypatch):
     document = SimpleNamespace(
         file_id="doc-1",

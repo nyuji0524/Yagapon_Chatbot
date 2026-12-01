@@ -341,7 +341,7 @@ def test_app_startup_reconciles_completed_replay_checkpoints(tmp_path):
     bot.recording_replays.reconcile_completed_checkpoints.assert_called_once_with()
     events = bot.operations.recent_events()
     assert any(
-        entry["component"] == "recording_replay"
+        entry["component"] == "recording_reprocessing"
         and entry["event"] == "startup_reconcile"
         and entry["outcome"] == "success"
         and entry["details"]["checkpoints_reconciled"] == 2
@@ -552,6 +552,31 @@ def test_recording_replay_api_is_authenticated_and_targets_named_guild(monkeypat
         target_channel=bot.guilds[0].system_channel,
         retranscribe=False,
     )
+
+
+def test_recording_reprocessing_api_is_canonical_and_legacy_route_is_hidden(monkeypatch):
+    monkeypatch.setenv("YAGAPON_API_TOKEN", "secret")
+    client, _bot = make_client()
+    headers = {"Authorization": "Bearer secret"}
+    monkeypatch.setattr(
+        "api.recordings.find_recording_artifact",
+        lambda _id: SimpleNamespace(session_id="session-long"),
+    )
+
+    response = client.post(
+        "/admin/recordings/reprocess",
+        headers=headers,
+        json={"session_id": "session-long", "target_guild_name": "毛蟹"},
+    )
+    paths = client.get("/openapi.json").json()["paths"]
+
+    assert response.status_code == 202
+    assert "/admin/recordings/reprocess" in paths
+    assert "/admin/recordings/reprocess-longest" in paths
+    assert "/admin/recordings/reprocess/{job_id}" in paths
+    assert "/admin/recordings/replay" not in paths
+    assert "/admin/recordings/replay-longest" not in paths
+    assert "/admin/recordings/replay/{job_id}" not in paths
 
 
 def test_recording_replay_api_does_not_expose_incomplete_review_override(monkeypatch):

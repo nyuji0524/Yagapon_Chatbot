@@ -1182,7 +1182,7 @@ class YagaPon(discord.Bot):
             recording_replays = getattr(self, "recording_replays", None)
             if recording_replays is not None:
                 await run_bounded(
-                    "Recording replay shutdown",
+                    "Recording reprocessing shutdown",
                     lambda timeout: recording_replays.shutdown(timeout=timeout),
                     cap=5.0,
                 )

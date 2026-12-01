@@ -1,4 +1,9 @@
-"""Non-destructive replay of archived VC recordings for production-like testing."""
+"""Non-destructive reprocessing of archived VC recordings.
+
+The module name is retained as an import compatibility shim for older workers
+and persisted jobs. New public names and identifiers are defined by the
+recording reprocessing contract.
+"""
 
 from __future__ import annotations
 
@@ -44,6 +49,17 @@ from bot.recording_publication import (
     UnsafeRecordingPublication,
     load_safe_finalized_recording,
     require_complete_transcript_provenance,
+)
+from bot.recording_reprocessing_contract import (
+    DRIVE_IDEMPOTENCY_NAMESPACE,
+    JOB_PREFIX,
+    PERSISTENCE_MODE,
+    failure_notice,
+    is_reprocessing_job_id,
+    meeting_title,
+    result_title,
+    start_notice,
+    valid_reprocessing_job_id,
 )
 
 log = logging.getLogger("yagapon.recording_replay")
@@ -207,7 +223,7 @@ def reconcile_completed_replay_checkpoints(root: Path | None = None) -> dict[str
 def _drive_session_id(artifact: "RecordingArtifact", target_guild_id: int) -> str:
     """Return a retry-stable Drive idempotency key for a replay artifact."""
     return (
-        f"recording-replay:{target_guild_id}:"
+        f"{DRIVE_IDEMPOTENCY_NAMESPACE}:{target_guild_id}:"
         f"{artifact.source_guild_id}:{artifact.session_id}"
     )
 
@@ -365,7 +381,7 @@ def list_recording_artifacts() -> list[RecordingArtifact]:
     if transcript_archive.exists():
         for path in transcript_archive.glob("*/*.md"):
             try:
-                if path.stem.startswith("replay-"):
+                if is_reprocessing_job_id(path.stem):
                     continue
                 guild_id = int(path.parent.name)
                 key = (guild_id, path.stem)
@@ -602,7 +618,7 @@ class ReadOnlyReplaySink:
     ):
         self.artifact = artifact
         self.guild_id = target_guild_id
-        self.channel_name = f"replay-{artifact.channel_name}"
+        self.channel_name = meeting_title(artifact.channel_name)
         self.mode = "listen"
         self.session_dir = replay_root() / job_id
         self.review_only = review_only
@@ -693,7 +709,7 @@ class ReadOnlyReplaySink:
             self.session_dir.name,
             self.channel_name,
             content,
-            mode="recording-replay",
+            mode=PERSISTENCE_MODE,
             transcript_complete=not self.review_only,
             capture_integrity_failed=(
                 self.review_only or self.artifact.capture_integrity_failed
@@ -748,9 +764,9 @@ class RecordingReplayManager:
         review_actor=None,
     ) -> ReplayJob:
         if self._closing:
-            raise RuntimeError("recording replay manager is shutting down")
+            raise RuntimeError("recording reprocessing manager is shutting down")
         if self.active():
-            raise RuntimeError("another recording replay is already running")
+            raise RuntimeError("another recording reprocessing job is already running")
         if transcription_quality not in {"standard", "high_accuracy"}:
             raise ValueError("invalid transcription quality")
         if review_only:
@@ -770,7 +786,7 @@ class RecordingReplayManager:
             )
         now = datetime.now(timezone.utc).isoformat()
         job = ReplayJob(
-            id=f"replay-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid4().hex[:8]}",
+            id=f"{JOB_PREFIX}{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid4().hex[:8]}",
             source_session_id=artifact.session_id,
             source_guild_id=artifact.source_guild_id,
             target_guild_id=target_channel.guild.id,
@@ -819,7 +835,7 @@ class RecordingReplayManager:
             )
             if stubborn:
                 log.error(
-                    "Recording replay shutdown deadline reached; abandoning %s task(s)",
+                    "Recording reprocessing shutdown deadline reached; abandoning %s task(s)",
                     len(stubborn),
                 )
 
@@ -827,7 +843,7 @@ class RecordingReplayManager:
         in_memory = self.jobs.get(job_id)
         if in_memory:
             return in_memory
-        if not re.fullmatch(r"replay-[A-Za-z0-9_.-]{1,120}", job_id):
+        if not valid_reprocessing_job_id(job_id):
             return None
         path = replay_root() / job_id / "job.json"
         try:
@@ -887,10 +903,10 @@ class RecordingReplayManager:
                     config=getattr(self.bot, "config", None),
                 )
             if job.review_only:
-                heading = "⚠️ 中断録音の確認用文字起こしを開始します。"
+                heading = start_notice(review_only=True)
                 method = "不完全PCMの確認専用"
             else:
-                heading = "🧪 長時間録音のテスト議事録生成を開始します。"
+                heading = start_notice(review_only=False)
                 method = (
                     "PCMから再文字起こし"
                     if job.retranscribe
@@ -910,9 +926,9 @@ class RecordingReplayManager:
                     save_external_transcript,
                     job.target_guild_id,
                     job.id,
-                    f"テスト再生 - {artifact.channel_name}",
+                    meeting_title(artifact.channel_name),
                     transcript,
-                    mode="recording-replay",
+                    mode=PERSISTENCE_MODE,
                     transcript_complete=True,
                     capture_integrity_failed=False,
                     status="transcript_reused",
@@ -927,7 +943,7 @@ class RecordingReplayManager:
                     artifact.source_guild_id,
                     SimpleNamespace(
                         id=0,
-                        name=f"テスト再生 - {artifact.channel_name}",
+                        name=meeting_title(artifact.channel_name),
                         guild=SimpleNamespace(id=artifact.source_guild_id),
                     ),
                     VoiceMode.LISTEN,
@@ -1016,7 +1032,7 @@ class RecordingReplayManager:
             minutes = await generate_minutes(
                 new_genai_client(os.environ.get("GOOGLE_API_KEY", "")),
                 transcript,
-                title=f"テスト再生 - {artifact.channel_name}",
+                title=meeting_title(artifact.channel_name),
                 glossary_text=self.bot.config.get_glossary_text(artifact.source_guild_id),
                 speaker_roster=self.bot._build_members_info(artifact.source_guild_id),
                 meeting_date=display_meeting_date(artifact.started_at or None),
@@ -1042,7 +1058,7 @@ class RecordingReplayManager:
             from bot.commands.voice_cmd import _summarize_minutes
             from bot.gdrive import upload_minutes, upload_transcript
 
-            title = f"[テスト] {artifact.channel_name} {artifact.session_id}"
+            title = meeting_title(artifact.channel_name)
             drive_session_id = _drive_session_id(artifact, job.target_guild_id)
             publish_batch = asyncio.gather(
                 upload_transcript(
@@ -1114,7 +1130,7 @@ class RecordingReplayManager:
             )
 
             embed = discord.Embed(
-                title=f"🧪 テスト議事録 - {artifact.channel_name}",
+                title=result_title(artifact.channel_name),
                 description=summary[:4096],
                 color=discord.Color.green(),
             )
@@ -1147,7 +1163,7 @@ class RecordingReplayManager:
                 job_stage=job.stage,
             )
             self.bot.operations.record_event(
-                "recording_replay", "minutes", "success",
+                "recording_reprocessing", "minutes", "success",
                 guild_id=job.target_guild_id, item_key=job.id,
                 details={
                     "source_guild_id": artifact.source_guild_id,
@@ -1187,16 +1203,15 @@ class RecordingReplayManager:
             )
             if not isinstance(exc, UnsafeRecordingPublication):
                 self.bot.operations.record_event(
-                    "recording_replay", "minutes", "failed",
+                    "recording_reprocessing", "minutes", "failed",
                     guild_id=job.target_guild_id, item_key=job.id,
                     details={"error_type": type(exc).__name__},
                 )
-            log.exception("Recording replay failed job=%s", job.id)
+            log.exception("Recording reprocessing failed job=%s", job.id)
             if not isinstance(exc, UnsafeRecordingPublication):
                 try:
                     await target_channel.send(
-                        f"❌ テスト議事録の生成に失敗しました。\n"
-                        f"ジョブ: `{job.id}` / 失敗段階: `{failed_stage}` / 種別: `{type(exc).__name__}`",
+                        failure_notice(job.id, failed_stage, type(exc).__name__),
                         silent=True,
                     )
                 except Exception:

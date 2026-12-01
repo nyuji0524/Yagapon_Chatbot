@@ -31,7 +31,7 @@ Discordへ検証メッセージを大量投稿したり、本番ロール・鍵�
 | サーバーsetup | カテゴリ・チャンネル・フォーラム・局間権限・管理者権限・再実行 | 単体済み |
 | 鍵管理 | あけ・しめ・さしかえ、209申請、渉外承認、所持状況、強制返却、reminder | 単体済み |
 | Slash command共通エラー | 初回応答済み/未応答の両方でephemeral通知、内部例外非表示、安全な運用記録 | 単体済み |
-| 管理API | health/status/ask/backfill、recording replay、catalog、operations、RAG summary/query/mirror | 単体済み・要本番確認 |
+| 管理API | health/status/ask/backfill、recording reprocessing、catalog、operations、RAG summary/query/mirror | 単体済み・要本番確認 |
 | 起動・終了 | preflight、command sync、worker開始、signal重複、task cancel/await、最終flush | 単体済み |
 | CI・デプロイ | test/lint/build、OIDC、Artifact Registry、GCE deploy、health/rollback、定期RAG評価 | 構文・単体済み・要本番確認 |
 

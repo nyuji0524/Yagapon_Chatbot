@@ -65,9 +65,9 @@ def register(bot):
             await ctx.followup.send(
                 "❌ テスト失敗だぽん...\n"
                 "以下を確認してほしいぽん：\n"
-                "- VMのサービスアカウントがフォルダの投稿者以上か\n"
+                "- `/drive_status` に表示される認証アカウントが、フォルダの編集者以上か\n"
                 "- Drive APIとDocs APIが有効か\n"
-                "- コンテナでApplication Default Credentialsを取得できるか",
+                "- コンテナでGoogle OAuth認証情報を取得できるか",
                 ephemeral=True,
             )
 
@@ -91,10 +91,13 @@ def register(bot):
         try:
             diagnosis = await diagnose_drive(folder_url)
             folder = diagnosis["folder"]
+            account = diagnosis.get("authenticated_account", {})
+            account_label = account.get("email") or account.get("display_name") or "不明"
             access = "✅ 書き込み可能" if diagnosis["can_add_children"] else "❌ 書き込み権限なし"
             await ctx.followup.send(
                 "📁 **Google Drive連携ステータス**\n\n"
                 f"**認証**: ✅ {diagnosis['credential_source']}\n"
+                f"**アカウント**: `{account_label}`\n"
                 f"**フォルダ**: ✅ {folder.get('name', folder.get('id'))}\n"
                 f"**権限**: {access}",
                 ephemeral=True,

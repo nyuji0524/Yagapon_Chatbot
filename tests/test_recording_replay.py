@@ -368,9 +368,13 @@ async def test_replay_manager_posts_minutes_from_existing_transcript(tmp_path, m
     await asyncio.gather(*list(manager._tasks))
 
     assert job.status == "completed"
+    assert job.id.startswith("reprocess-")
     assert Path(job.minutes_path).read_text(encoding="utf-8").startswith("# 議事録")
     assert channel.send.await_count == 2
+    assert generated.await_args.kwargs["title"] == "長時間会議"
     assert generated.await_args.kwargs["speaker_roster"] == "中山 | IT局長"
+    assert upload_minutes.await_args.args[3] == "長時間会議"
+    assert upload_transcript.await_args.args[3] == "長時間会議"
     stable_drive_session = "recording-replay:999:123:session-long"
     assert upload_minutes.await_args.kwargs["session_id"] == stable_drive_session
     assert upload_transcript.await_args.kwargs["session_id"] == stable_drive_session
