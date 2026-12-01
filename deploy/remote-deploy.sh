@@ -15,6 +15,10 @@ rag_eval_source="$staging_dir/rag-eval-control.sh"
 rag_eval_target="$app_dir/deploy/rag-eval-control.sh"
 rag_eval_cases_source="$staging_dir/rag-eval-cases.yaml"
 rag_eval_cases_target="$app_dir/deploy/rag-eval-cases.yaml"
+recording_reprocessing_source="$staging_dir/recording-reprocessing-control.sh"
+recording_reprocessing_target="$app_dir/deploy/recording-reprocessing-control.sh"
+recording_replay_source="$staging_dir/recording-replay-control.sh"
+recording_replay_target="$app_dir/deploy/recording-replay-control.sh"
 bootstrap_source="$staging_dir/remote-bootstrap.sh"
 bootstrap_target="$app_dir/deploy/remote-bootstrap.sh"
 backup_dir=/var/backups/yagapon/"$(date -u +%Y%m%dT%H%M%SZ)"
@@ -44,7 +48,8 @@ if [[ "$staging_dir" != /tmp \
   exit 2
 fi
 if [[ ! -f "$compose_source" || ! -f "$staging_dir/remote-deploy.sh" || ! -f "$unit_source" \
-  || ! -f "$rag_eval_source" || ! -f "$bootstrap_source" ]]; then
+  || ! -f "$rag_eval_source" || ! -f "$recording_reprocessing_source" \
+  || ! -f "$recording_replay_source" || ! -f "$bootstrap_source" ]]; then
   echo "Deployment files were not copied to the staging directory" >&2
   exit 2
 fi
@@ -266,6 +271,8 @@ install -m 0644 "$unit_source" "$unit_target"
 install -d -o root -g root -m 0755 "$app_dir/deploy"
 install -o root -g root -m 0755 "$rag_eval_source" "$rag_eval_target"
 install -o root -g root -m 0644 "$rag_eval_cases_source" "$rag_eval_cases_target"
+install -o root -g root -m 0755 "$recording_reprocessing_source" "$recording_reprocessing_target"
+install -o root -g root -m 0755 "$recording_replay_source" "$recording_replay_target"
 systemctl daemon-reload
 
 oauth_secret=$(sed -n 's/^YAGAPON_GOOGLE_OAUTH_SECRET=//p' "$deploy_env" | tail -1)

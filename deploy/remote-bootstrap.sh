@@ -60,6 +60,8 @@ required=(
   remote-deploy.sh
   rag-eval-control.sh
   rag-eval-cases.yaml
+  recording-reprocessing-control.sh
+  recording-replay-control.sh
   yagapon.service
 )
 for name in "${required[@]}"; do
