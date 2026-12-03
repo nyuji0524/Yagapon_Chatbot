@@ -405,6 +405,16 @@ class RagStore:
                     connection.execute(
                         f"ALTER TABLE evidence_chunks_v2 ADD COLUMN {column} {sql_type}"
                     )
+            # Stage 1 originally defaulted missing ACL metadata to ``guild``.
+            # Those shadow rows cannot be distinguished from genuinely
+            # guild-visible evidence after the fact.  They are not used by the
+            # answer path, so fail closed by discarding the old schema and let
+            # normal ingestion rebuild only evidence-v2 rows from source
+            # metadata under the corrected ACL contract.
+            connection.execute(
+                "DELETE FROM evidence_chunks_v2 WHERE schema != ?",
+                (EVIDENCE_SCHEMA,),
+            )
             connection.execute(
                 """
                 INSERT OR IGNORE INTO evidence_chunk_products_v2 (chunk_id, product_id)

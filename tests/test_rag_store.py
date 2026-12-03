@@ -87,6 +87,27 @@ def test_upsert_parallel_records_common_evidence_chunks(tmp_path):
     assert "追加決定" in "\n".join(chunk["text"] for chunk in replaced)
 
 
+def test_opening_store_discards_pre_fail_closed_shadow_chunks(tmp_path):
+    path = tmp_path / "rag.sqlite3"
+    store = RagStore(path)
+    store.upsert_document(
+        "documents/legacy-shadow",
+        "限定チャンネルだった可能性のある記録",
+        metadata(28),
+    )
+    chunk = store.list_evidence_chunks("doc-28")[0]
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "UPDATE evidence_chunks_v2 SET schema = 'evidence-v1' WHERE chunk_id = ?",
+            (chunk["chunk_id"],),
+        )
+
+    reopened = RagStore(path)
+
+    assert reopened.list_evidence_chunks("doc-28") == []
+    assert reopened.list_evidence_products("doc-28") == []
+
+
 def test_legacy_database_migrates_category_to_explicit_lineage(tmp_path):
     path = tmp_path / "legacy.sqlite3"
     with sqlite3.connect(path) as connection:
