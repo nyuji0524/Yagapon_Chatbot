@@ -49,6 +49,44 @@ def test_discord_lineage_survives_upsert_and_get_document(tmp_path):
     assert curated_source[0]["category_id"] == 202
 
 
+def test_upsert_parallel_records_common_evidence_chunks(tmp_path):
+    store = RagStore(tmp_path / "rag.sqlite3")
+    evidence_metadata = metadata(28) + [
+        {"key": "source_type", "string_value": "discord_conversation"},
+        {"key": "authority", "string_value": "conversation"},
+        {"key": "status", "string_value": "raw"},
+        {"key": "repository", "string_value": ""},
+    ]
+    body = "\n\n".join(
+        f"[Speaker {index}]: {'会議で確認した内容です。' * 80}"
+        for index in range(8)
+    )
+
+    store.upsert_document("documents/evidence", body, evidence_metadata)
+    chunks = store.list_evidence_chunks("doc-28")
+
+    assert len(chunks) > 1
+    assert [chunk["ordinal"] for chunk in chunks] == list(range(len(chunks)))
+    assert {chunk["evidence_class"] for chunk in chunks} == {"raw_record"}
+    assert {chunk["product_id"] for chunk in chunks} == {"committee_operations"}
+    assert {chunk["schema"] for chunk in chunks} == {"evidence-v1"}
+
+    stable_ids = [chunk["chunk_id"] for chunk in chunks]
+    store.upsert_document("documents/evidence-new", body, evidence_metadata)
+    assert [
+        chunk["chunk_id"] for chunk in store.list_evidence_chunks("doc-28")
+    ] == stable_ids
+
+    store.upsert_document(
+        "documents/evidence-new",
+        body + "\n\n[Speaker X]: 追加決定",
+        evidence_metadata,
+    )
+    replaced = store.list_evidence_chunks("doc-28")
+    assert replaced
+    assert "追加決定" in "\n".join(chunk["text"] for chunk in replaced)
+
+
 def test_legacy_database_migrates_category_to_explicit_lineage(tmp_path):
     path = tmp_path / "legacy.sqlite3"
     with sqlite3.connect(path) as connection:
@@ -523,6 +561,8 @@ def test_restore_document_snapshots_replaces_partial_generation_atomically(tmp_p
     assert restored["remote_name"] == "documents/old"
     assert restored["body"] == "old body"
     assert store.get_document("doc-28") is None
+    assert store.list_evidence_chunks("doc-27")[0]["text"] == "old body"
+    assert store.list_evidence_chunks("doc-28") == []
 
 
 def test_exact_search_honors_calendar_date_filter(tmp_path):

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from bot.evidence import EVIDENCE_SCHEMA, EvidenceChunk, chunks_for_document
 from bot.knowledge_authority import (
     CURRENT_IMPLEMENTATION_AUTHORITIES,
     CURRENT_STATUSES,
@@ -208,6 +209,59 @@ class RagStore:
                     ON documents(guild_id, festival);
                 CREATE INDEX IF NOT EXISTS documents_remote_name
                     ON documents(remote_name);
+                CREATE TABLE IF NOT EXISTS evidence_chunks_v2 (
+                    chunk_id TEXT PRIMARY KEY,
+                    document_key TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    source_url TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    evidence_class TEXT NOT NULL,
+                    festival INTEGER,
+                    valid_from TEXT NOT NULL,
+                    valid_to TEXT NOT NULL,
+                    access_scope TEXT NOT NULL,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER,
+                    repository TEXT NOT NULL,
+                    commit_sha TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    schema TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(document_key, ordinal)
+                );
+                CREATE INDEX IF NOT EXISTS evidence_chunks_v2_document
+                    ON evidence_chunks_v2(document_key);
+                CREATE INDEX IF NOT EXISTS evidence_chunks_v2_scope
+                    ON evidence_chunks_v2(product_id, evidence_class, festival);
+                CREATE VIRTUAL TABLE IF NOT EXISTS evidence_chunks_v2_fts USING fts5(
+                    text,
+                    content='evidence_chunks_v2',
+                    content_rowid='rowid',
+                    tokenize='trigram'
+                );
+                CREATE TRIGGER IF NOT EXISTS evidence_chunks_v2_fts_after_insert
+                AFTER INSERT ON evidence_chunks_v2 BEGIN
+                    INSERT INTO evidence_chunks_v2_fts(rowid, text)
+                    VALUES (new.rowid, new.text);
+                END;
+                CREATE TRIGGER IF NOT EXISTS evidence_chunks_v2_fts_after_delete
+                AFTER DELETE ON evidence_chunks_v2 BEGIN
+                    INSERT INTO evidence_chunks_v2_fts(evidence_chunks_v2_fts, rowid, text)
+                    VALUES ('delete', old.rowid, old.text);
+                END;
+                CREATE TRIGGER IF NOT EXISTS evidence_chunks_v2_fts_after_update
+                AFTER UPDATE OF text ON evidence_chunks_v2 BEGIN
+                    INSERT INTO evidence_chunks_v2_fts(evidence_chunks_v2_fts, rowid, text)
+                    VALUES ('delete', old.rowid, old.text);
+                    INSERT INTO evidence_chunks_v2_fts(rowid, text)
+                    VALUES (new.rowid, new.text);
+                END;
+                CREATE TRIGGER IF NOT EXISTS documents_evidence_v2_after_delete
+                AFTER DELETE ON documents BEGIN
+                    DELETE FROM evidence_chunks_v2 WHERE document_key = old.document_key;
+                END;
                 CREATE TABLE IF NOT EXISTS rag_store_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -422,6 +476,9 @@ class RagStore:
         category_name = str(values.get("category_name") or values.get("category") or "")
         legacy_category = str(values.get("category") or category_name)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        evidence_metadata = dict(values)
+        evidence_metadata["document_key"] = document_key
+        evidence_chunks = chunks_for_document(text, evidence_metadata)
         pending = tuple(
             dict.fromkeys(
                 str(name)
@@ -527,6 +584,12 @@ class RagStore:
                     now,
                 ),
             )
+            self._replace_evidence_chunks(
+                connection,
+                document_key,
+                evidence_chunks,
+                now,
+            )
             connection.executemany(
                 """
                 INSERT OR REPLACE INTO pending_document_deletions
@@ -554,6 +617,65 @@ class RagStore:
                     )
 
         self._write(upsert)
+
+    @staticmethod
+    def _replace_evidence_chunks(
+        connection: sqlite3.Connection,
+        document_key: str,
+        chunks: tuple[EvidenceChunk, ...],
+        now: str,
+    ) -> None:
+        """Atomically mirror a legacy document into the inactive v2 index."""
+        connection.execute(
+            "DELETE FROM evidence_chunks_v2 WHERE document_key = ?",
+            (document_key,),
+        )
+        connection.executemany(
+            """
+            INSERT INTO evidence_chunks_v2 (
+                chunk_id, document_key, ordinal, text, title, source_url,
+                product_id, evidence_class, festival, valid_from, valid_to,
+                access_scope, guild_id, channel_id, repository, commit_sha,
+                content_hash, schema, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                (
+                    chunk.chunk_id,
+                    chunk.document_key,
+                    chunk.ordinal,
+                    chunk.text,
+                    chunk.title,
+                    chunk.source_url,
+                    chunk.product_id,
+                    chunk.evidence_class.value,
+                    chunk.festival,
+                    chunk.valid_from,
+                    chunk.valid_to,
+                    chunk.access_scope,
+                    chunk.guild_id,
+                    chunk.channel_id,
+                    chunk.repository,
+                    chunk.commit,
+                    chunk.content_hash,
+                    EVIDENCE_SCHEMA,
+                    now,
+                )
+                for chunk in chunks
+            ),
+        )
+
+    def list_evidence_chunks(self, document_key: str) -> list[dict]:
+        """Expose parallel-index rows for migration audits and tests."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM evidence_chunks_v2
+                WHERE document_key = ? ORDER BY ordinal
+                """,
+                (document_key,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     @staticmethod
     def upload_payload_sha256(
@@ -875,6 +997,15 @@ class RagStore:
                 f"VALUES ({value_placeholders})",
                 (tuple(row.get(column) for column in columns) for row in rows),
             )
+            for row in rows:
+                document_key = str(row.get("document_key") or "")
+                body = str(row.get("body") or "")
+                self._replace_evidence_chunks(
+                    connection,
+                    document_key,
+                    chunks_for_document(body, row),
+                    str(row.get("updated_at") or datetime.now(timezone.utc).isoformat()),
+                )
 
         self._write(restore)
 
