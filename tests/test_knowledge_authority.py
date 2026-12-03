@@ -6,6 +6,7 @@ from bot.knowledge_authority import (
     authority_instruction,
     authority_score,
     can_answer_directly,
+    capability_repository,
     classify_question,
     classify_question_facets,
     direct_authorities,
@@ -32,6 +33,14 @@ def test_question_classification_covers_source_authority_modes():
     assert classify_question("新歓Webで他局から要求があった内容をまとめて") == QuestionKind.HISTORY
     assert classify_question("正常に処理が終わった録音PCMは残りますか") == QuestionKind.DATA_CONTRACT
     assert classify_question("27thで整理券機能全体を管理できたロールは何ですか") == QuestionKind.AUTHORIZATION
+
+
+def test_capability_repository_resolves_product_aliases_without_answer_content():
+    assert (
+        capability_repository("やがサポートで利用できる機能を教えて")
+        == "YagamiFes-IT/Yaga_Support"
+    )
+    assert capability_repository("一般的な機能を教えて") is None
 
 
 def test_authority_priority_changes_with_question_kind():

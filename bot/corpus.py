@@ -62,6 +62,7 @@ from bot.knowledge_authority import (
     authority_instruction,
     authority_score,
     can_answer_directly,
+    capability_repository,
     classify_question_facets,
     direct_authorities,
     is_history_narrative_source,
@@ -3831,6 +3832,11 @@ class CorpusManager:
         date_from = target_window.starts_on.isoformat() if target_window else None
         date_to = target_window.ends_on.isoformat() if target_window else None
         question_kind = self._one_pass_question_kind(question)
+        target_repository = (
+            capability_repository(question)
+            if question_kind is QuestionKind.CAPABILITY
+            else None
+        )
         comprehensive = requires_comprehensive_answer(question)
         lexical_limit = (
             RAG_COMPREHENSIVE_LEXICAL_CANDIDATES
@@ -3860,6 +3866,13 @@ class CorpusManager:
             allowed_channel_ids=allowed_channel_ids,
             allow_unrestricted_conversations=allow_unrestricted_conversations,
         )
+        if target_repository:
+            repository_filter = f'repository = "{target_repository}"'
+            metadata_filter = (
+                f"({metadata_filter}) AND {repository_filter}"
+                if metadata_filter
+                else repository_filter
+            )
 
         terms = self.rag_store.query_terms(question, glossary)
         lexical_hits = (
@@ -3901,6 +3914,14 @@ class CorpusManager:
                 }.values()
             )
         lexical_hits = _filter_retrieval_plumbing_hits(question, lexical_hits)
+        if target_repository:
+            repository_prefix = target_repository.casefold() + ":"
+            lexical_hits = [
+                hit
+                for hit in lexical_hits
+                if hit.source_type not in {"source_code", "source_code_history"}
+                or hit.channel_name.casefold().startswith(repository_prefix)
+            ]
         if not allows_unreviewed_evidence(question_kind):
             lexical_hits = [
                 hit
@@ -4067,6 +4088,7 @@ class CorpusManager:
                     sources,
                     lexical_hits,
                     firebase_evidence,
+                    limit=2 if definition_question else 4,
                 )
                 sources = [source for source in sources if rendered_citation_is_safe(source)]
                 if not sources:
