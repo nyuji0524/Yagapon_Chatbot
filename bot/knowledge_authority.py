@@ -11,6 +11,7 @@ class QuestionKind(StrEnum):
     RUNTIME = "runtime"
     AUTHORIZATION = "authorization"
     USAGE = "usage"
+    CAPABILITY = "capability"
     DATA_CONTRACT = "data_contract"
     HISTORY = "history"
     PEOPLE = "people"
@@ -77,6 +78,11 @@ QUESTION_KIND_RULES = (
         r"使い方|操作方法|手順|どうやって|コマンド|申請方法|設定方法|入力方法",
     ),
     (
+        QuestionKind.CAPABILITY,
+        r"(?:利用|提供|搭載|実装)?(?:できる|している)?機能|何ができる|できること|"
+        r"機能(?:一覧|概要|を教えて|について)|どんな(?:アプリ|システム|サービス)",
+    ),
+    (
         QuestionKind.HISTORY,
         r"経緯|なぜ|以前|過去|当時|"
         r"(?:議事録|会議記録).{0,16}(?:内容|要約|要点|決定|結論|議題|発言|何が|まとめ|アクション)|"
@@ -113,6 +119,21 @@ def classify_question_facets(question: str) -> tuple[QuestionKind, ...]:
     if QuestionKind.AUTHORIZATION in facets and QuestionKind.PEOPLE in facets:
         # 「誰が操作できる」は人物紹介ではなく認可の一部。
         facets.remove(QuestionKind.PEOPLE)
+    if QuestionKind.CAPABILITY in facets and any(
+        kind in facets
+        for kind in (
+            QuestionKind.AUTHORIZATION,
+            QuestionKind.DATA_CONTRACT,
+            QuestionKind.RUNTIME,
+            QuestionKind.POLICY,
+            QuestionKind.USAGE,
+            QuestionKind.HISTORY,
+        )
+    ):
+        # ``整理券機能を管理できるロール`` is an authorization question,
+        # not a second product-overview request. Capability is deliberately a
+        # fallback intent for broad feature inventories.
+        facets.remove(QuestionKind.CAPABILITY)
     if (
         QuestionKind.HISTORY in facets
         and QuestionKind.RUNTIME in facets
@@ -171,6 +192,10 @@ _PRIORITIES = {
         "canonical", "curated", "deployed_implementation", "repository_context",
         "reviewed_record", "live_data", "conversation",
     ),
+    QuestionKind.CAPABILITY: (
+        "deployed_implementation", "repository_context", "canonical", "curated",
+        "reviewed_record", "live_data", "conversation",
+    ),
     QuestionKind.DATA_CONTRACT: (
         "deployed_implementation", "repository_context", "canonical", "curated",
         "reviewed_record", "live_data", "conversation",
@@ -198,6 +223,9 @@ _DIRECT_AUTHORITIES = {
         "deployed_implementation", "canonical", "repository_context", "curated",
     },
     QuestionKind.USAGE: {"canonical", "curated", "deployed_implementation", "repository_context"},
+    QuestionKind.CAPABILITY: {
+        "deployed_implementation", "repository_context", "canonical", "curated",
+    },
     QuestionKind.DATA_CONTRACT: {
         "deployed_implementation", "repository_context", "canonical", "curated",
     },
@@ -274,6 +302,11 @@ def authority_instruction(kind: QuestionKind) -> str:
             "クライアントの表示制御やFirebaseのユーザーデータだけで許可を断定しないぽん。"
         ),
         QuestionKind.USAGE: "操作方法は現行マニュアルを優先し、実装と食い違う場合はその差を示すぽん。",
+        QuestionKind.CAPABILITY: (
+            "機能一覧は本体リポジトリの現在の画面・ルーター・サービス実装を最優先するぽん。"
+            "プライバシーポリシー、利用規約、変更履歴だけから機能がないと判断せず、"
+            "利用者種別で機能が異なる場合は分けて説明するぽん。"
+        ),
         QuestionKind.DATA_CONTRACT: "保存先とデータ契約はスキーマ・サーバー実装・migrationを優先するぽん。",
         QuestionKind.HISTORY: (
             "経緯は承認済み議事録・決定記録を優先し、GitHub変更履歴はコード変更の一次根拠、"

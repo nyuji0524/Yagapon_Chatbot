@@ -968,6 +968,18 @@ class RagStore:
     def query_terms(question: str, glossary: dict | None = None) -> list[str]:
         terms = []
         normalized = question.casefold()
+        # Product names are commonly written in Japanese in Discord while
+        # repository metadata and source headers use their Latin project name.
+        # Treat these as spelling aliases, not domain facts or answer content.
+        product_aliases = {
+            "やがサポート": ("Yaga_Support", "Yaga Support"),
+            "やがサポ": ("Yaga_Support", "Yaga Support"),
+            "やがみー": ("Yagamy",),
+            "ヤガミー": ("Yagamy",),
+        }
+        for label, aliases in product_aliases.items():
+            if label.casefold() in normalized:
+                terms.extend((label, *aliases))
         for label, entry in (glossary or {}).items():
             aliases = entry.get("aliases", []) if isinstance(entry, dict) else []
             for value in [label, *aliases]:
