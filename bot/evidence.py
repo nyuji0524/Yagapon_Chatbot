@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Iterable, Mapping
 
-EVIDENCE_SCHEMA = "evidence-v1"
+EVIDENCE_SCHEMA = "evidence-v2"
 MIN_CHUNK_TOKENS = 300
 TARGET_CHUNK_TOKENS = 600
 MAX_CHUNK_TOKENS = 800
@@ -40,7 +40,11 @@ class EvidenceChunk:
     title: str
     source_url: str
     product_id: str
+    product_ids: tuple[str, ...]
     evidence_class: EvidenceClass
+    authority: str
+    status: str
+    deployment_status: str
     festival: int | None
     valid_from: str
     valid_to: str
@@ -49,6 +53,9 @@ class EvidenceChunk:
     channel_id: int | None
     repository: str
     commit: str
+    source_path: str
+    start_line: int | None
+    end_line: int | None
     content_hash: str
 
     def file_search_metadata(self) -> tuple[dict, ...]:
@@ -58,9 +65,12 @@ class EvidenceChunk:
             {"key": "chunk_id", "string_value": self.chunk_id},
             {"key": "document_key", "string_value": self.document_key},
             {"key": "product_id", "string_value": self.product_id},
+            {"key": "product_ids", "string_value": ",".join(self.product_ids)},
             {"key": "evidence_class", "string_value": self.evidence_class.value},
             {"key": "access_scope", "string_value": self.access_scope},
             {"key": "guild_id", "string_value": str(self.guild_id)},
+            {"key": "authority", "string_value": self.authority},
+            {"key": "status", "string_value": self.status},
             {"key": "content_hash", "string_value": self.content_hash},
         ]
         if self.festival is not None:
@@ -71,6 +81,16 @@ class EvidenceChunk:
             values.append({"key": "repository", "string_value": self.repository[:500]})
         if self.commit:
             values.append({"key": "commit_sha", "string_value": self.commit[:500]})
+        if self.valid_from:
+            values.append({"key": "valid_from", "string_value": self.valid_from[:500]})
+        if self.valid_to:
+            values.append({"key": "valid_to", "string_value": self.valid_to[:500]})
+        if self.source_path:
+            values.append({"key": "source_path", "string_value": self.source_path[:500]})
+        if self.start_line is not None:
+            values.append({"key": "start_line", "numeric_value": float(self.start_line)})
+        if self.end_line is not None:
+            values.append({"key": "end_line", "numeric_value": float(self.end_line)})
         return tuple(values)
 
 
@@ -110,6 +130,78 @@ def product_id_for(metadata: Mapping[str, object]) -> str:
     if source_type.startswith("meeting_") or source_type == "discord_conversation":
         return "committee_operations"
     return "committee_knowledge"
+
+
+_PRODUCT_TERMS = {
+    "yaga_support": ("やがサポ", "yaga support", "yaga_support"),
+    "yagamy": ("yagamy", "公式アプリ"),
+    "official_web": ("公式web", "公式サイト", "yagamifes_web"),
+    "firebase_backend": ("firestore", "firebase", "cloud functions"),
+    "oshaberi_yagapon": ("おしゃべりやがぽん", "yagapon_chatbot"),
+}
+
+
+def product_ids_for(metadata: Mapping[str, object], text: str = "") -> tuple[str, ...]:
+    """Return stable multi-product tags, preserving an explicit declaration."""
+    values: list[str] = []
+    explicit_many = metadata.get("product_ids")
+    if isinstance(explicit_many, (list, tuple, set)):
+        values.extend(str(item).strip().casefold() for item in explicit_many)
+    elif explicit_many:
+        values.extend(
+            item.strip().casefold()
+            for item in re.split(r"[,\s]+", str(explicit_many))
+        )
+    explicit_one = str(metadata.get("product_id") or "").strip().casefold()
+    if explicit_one:
+        values.append(explicit_one)
+
+    repository = str(metadata.get("repository") or "").strip().casefold()
+    if repository in _REPOSITORY_PRODUCTS:
+        values.append(_REPOSITORY_PRODUCTS[repository])
+
+    source_type = str(metadata.get("source_type") or metadata.get("source") or "").casefold()
+    if source_type.startswith("meeting_") or source_type in {
+        "discord_conversation",
+        "knowledge_repository",
+    }:
+        haystack = " ".join(
+            (
+                str(metadata.get("title") or ""),
+                str(metadata.get("channel_name") or ""),
+                text,
+            )
+        ).casefold()
+        for product_id, terms in _PRODUCT_TERMS.items():
+            if any(term in haystack for term in terms):
+                values.append(product_id)
+
+    if not values:
+        values.append(product_id_for(metadata))
+    return tuple(dict.fromkeys(value for value in values if value))
+
+
+def deployment_status_for(metadata: Mapping[str, object]) -> str:
+    authority = str(metadata.get("authority") or "").strip().casefold()
+    status = str(metadata.get("status") or "").strip().casefold()
+    if status in {"historical", "deprecated", "superseded"}:
+        return "historical"
+    if authority == "deployed_implementation" or status == "deployed":
+        return "deployed"
+    if authority == "repository_context":
+        return "repository_context"
+    return "not_applicable"
+
+
+def _chunk_source_url(source_url: str, start_line: int | None, end_line: int | None) -> str:
+    if not source_url or start_line is None or end_line is None:
+        return source_url
+    fragment = f"#L{start_line}-L{end_line}"
+    if re.search(r"#L\d+(?:-L\d+)?$", source_url):
+        return re.sub(r"#L\d+(?:-L\d+)?$", fragment, source_url)
+    if "github.com/" in source_url and "/blob/" in source_url:
+        return f"{source_url.split('#', 1)[0]}{fragment}"
+    return source_url
 
 
 def evidence_class_for(metadata: Mapping[str, object]) -> EvidenceClass:
@@ -250,6 +342,22 @@ def chunks_for_document(text: str, metadata: Mapping[str, object]) -> tuple[Evid
     if not body:
         return ()
     packed = _pack_units(_semantic_units(body))
+    product_ids = product_ids_for(metadata, body)
+    authority = str(metadata.get("authority") or "unknown").strip().casefold()
+    status = str(metadata.get("status") or "unknown").strip().casefold()
+    raw_access_scope = str(metadata.get("access_scope") or "unknown").strip().casefold()
+    channel_value = metadata.get("channel_id")
+    channel_id = int(channel_value) if channel_value not in (None, "") else None
+    access_scope = raw_access_scope if raw_access_scope in {"guild", "channel"} else "unknown"
+    if access_scope == "channel" and channel_id is None:
+        access_scope = "unknown"
+    source_start_line = int(metadata.get("start_line") or 1)
+    source_end_line = (
+        int(metadata["end_line"])
+        if metadata.get("end_line") not in (None, "")
+        else None
+    )
+    search_cursor = 0
     seen_hashes: dict[str, int] = {}
     chunks: list[EvidenceChunk] = []
     for ordinal, chunk_text in enumerate(packed):
@@ -259,6 +367,14 @@ def chunks_for_document(text: str, metadata: Mapping[str, object]) -> tuple[Evid
         identity = f"{EVIDENCE_SCHEMA}\0{document_key}\0{content_hash}\0{occurrence}"
         chunk_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
         festival_value = metadata.get("festival")
+        chunk_offset = body.find(chunk_text, search_cursor)
+        if chunk_offset >= 0:
+            chunk_start_line = source_start_line + body[:chunk_offset].count("\n")
+            chunk_end_line = chunk_start_line + chunk_text.count("\n")
+            search_cursor = chunk_offset + len(chunk_text)
+        else:
+            chunk_start_line = source_start_line
+            chunk_end_line = source_end_line
         chunks.append(
             EvidenceChunk(
                 chunk_id=chunk_id,
@@ -266,21 +382,28 @@ def chunks_for_document(text: str, metadata: Mapping[str, object]) -> tuple[Evid
                 ordinal=ordinal,
                 text=chunk_text,
                 title=str(metadata.get("title") or metadata.get("channel_name") or document_key),
-                source_url=str(metadata.get("source_url") or ""),
-                product_id=product_id_for(metadata),
+                source_url=_chunk_source_url(
+                    str(metadata.get("source_url") or ""),
+                    chunk_start_line,
+                    chunk_end_line,
+                ),
+                product_id=product_ids[0],
+                product_ids=product_ids,
                 evidence_class=evidence_class_for(metadata),
+                authority=authority,
+                status=status,
+                deployment_status=deployment_status_for(metadata),
                 festival=int(festival_value) if festival_value is not None else None,
                 valid_from=str(metadata.get("valid_from") or metadata.get("start_at") or ""),
                 valid_to=str(metadata.get("valid_to") or metadata.get("end_at") or ""),
-                access_scope=str(metadata.get("access_scope") or "guild"),
+                access_scope=access_scope,
                 guild_id=int(metadata.get("guild_id") or 0),
-                channel_id=(
-                    int(metadata["channel_id"])
-                    if metadata.get("channel_id") not in (None, "")
-                    else None
-                ),
+                channel_id=channel_id,
                 repository=str(metadata.get("repository") or ""),
                 commit=str(metadata.get("commit_sha") or metadata.get("commit") or ""),
+                source_path=str(metadata.get("source_path") or ""),
+                start_line=chunk_start_line,
+                end_line=chunk_end_line,
                 content_hash=content_hash,
             )
         )
