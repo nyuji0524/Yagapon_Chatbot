@@ -635,7 +635,8 @@ def _select_lexical_context_hits(
     if limit <= 0:
         return []
     prefer_implementation_source = bool(
-        question_kind is QuestionKind.DATA_CONTRACT
+        question_kind is QuestionKind.CAPABILITY
+        or question_kind is QuestionKind.DATA_CONTRACT
         and re.search(
             r"(?:実装|ソース|コード|コレクション名|定数|実際に使う)",
             question,
@@ -647,12 +648,32 @@ def _select_lexical_context_hits(
         if not prefer_implementation_source or hit.source_type != "source_code":
             return False
         path = hit.channel_name.replace("\\", "/").casefold()
-        return "/docs/" not in path and bool(
+        return not re.search(
+            r"(?:^|/)(?:policy|privacy|terms|legal)(?:/|$)|"
+            r"(?:privacy|policy|terms)[._-]?(?:page|view)?\.(?:dart|tsx?|jsx?)$",
+            path,
+        ) and "/docs/" not in path and bool(
             re.search(
                 r"\.(?:dart|js|jsx|ts|tsx|py|go|java|kt|swift|rs)(?::|$)",
                 path,
             )
         )
+
+    if question_kind is QuestionKind.CAPABILITY:
+        # A privacy policy can mention a product name many times, but it does
+        # not describe what users can actually do.  Keep current application
+        # code and reviewed product documentation in the candidate set while
+        # removing legal pages and historical diffs from capability answers.
+        hits = [
+            hit
+            for hit in hits
+            if hit.source_type != "source_code_history"
+            and not re.search(
+                r"(?:^|/)(?:policy|privacy|terms|legal)(?:/|$)|"
+                r"(?:privacy|policy|terms)[._-]?(?:page|view)?\.(?:dart|tsx?|jsx?)$",
+                hit.channel_name.replace("\\", "/").casefold(),
+            )
+        ]
 
     if question_kind is not QuestionKind.HISTORY:
         authority_before_relevance = not allows_unreviewed_evidence(question_kind)
@@ -1080,6 +1101,9 @@ SYSTEM_INSTRUCTION = (
     "根拠が質問全体と無関係な場合だけ、記録を見つけられなかったと答えるぽん。"
     "出典にない日付、数値、担当者、決定事項、実施内容は推測しないぽん。"
     "現在の状態は新しい正式資料・実装・Firebaseを優先し、過去の経緯は当時の記録として扱うぽん。\n\n"
+    "システムやアプリの機能を聞かれたら、プライバシーポリシーや利用規約ではなく、"
+    "本体の現在の画面・ルーター・サービス実装から確認するぽん。"
+    "詳細を確認できないと結論する前に、実装資料を検索するぽん。\n\n"
     "まず質問への結論や概要を自然な文章で説明し、名称・選択肢・手順など列挙が有効な部分だけ"
     "箇条書きを使うぽん。見出しや箇条書きを機械的に作らないぽん。"
     "検索断片を貼り付けず、関係する情報を統合して読みやすい回答にするぽん。"
@@ -3612,6 +3636,7 @@ class CorpusManager:
                 QuestionKind.RUNTIME: "現在の状態・実装",
                 QuestionKind.POLICY: "方針・決定",
                 QuestionKind.USAGE: "操作方法",
+                QuestionKind.CAPABILITY: "利用できる機能",
                 QuestionKind.HISTORY: "経緯・過去の記録",
                 QuestionKind.PEOPLE: "人物・担当",
                 QuestionKind.GENERAL: "関連情報",
@@ -3725,6 +3750,55 @@ class CorpusManager:
         if QuestionKind.RUNTIME in facets:
             return QuestionKind.RUNTIME
         return facets[0] if facets else QuestionKind.GENERAL
+
+    @staticmethod
+    def _is_general_definition_question(question: str) -> bool:
+        """Return whether a question asks for a timeless/basic definition."""
+        return bool(
+            re.search(
+                r"(?:とは|って(?:何|なん)|何(?:ですか|なの)|どんな(?:もの|祭|組織))",
+                question,
+                re.IGNORECASE,
+            )
+        ) and not bool(re.search(r"\d{1,3}(?:th|回)|去年|昨年|当時", question))
+
+    @staticmethod
+    def _selected_one_pass_sources(
+        parsed: ParsedModelAnswer,
+        audit_sources: tuple[str, ...] | list[str],
+        lexical_hits: list[LexicalHit],
+        firebase_evidence: list[FirebaseEvidence],
+        *,
+        limit: int = 4,
+    ) -> list[str]:
+        """Render a small source list tied to the evidence the answer used.
+
+        Grounding metadata is authoritative for File Search.  Exact/runtime
+        evidence keys are used when the model supplies them.  Older model
+        responses without keys retain a bounded compatibility fallback rather
+        than dumping every retrieval candidate into Discord.
+        """
+        sources = list(audit_sources)
+        keys = set(parsed.evidence_keys)
+        if keys:
+            selected_hits = [
+                hit
+                for hit in lexical_hits
+                if hit.document_key in keys or f"exact:{hit.document_key}" in keys
+            ]
+            selected_runtime = [
+                item
+                for item in firebase_evidence
+                if item.document_key in keys or f"runtime:{item.document_key}" in keys
+            ]
+        else:
+            remaining = max(0, limit - len(sources))
+            selected_hits = lexical_hits[:remaining]
+            remaining = max(0, limit - len(sources) - len(selected_hits))
+            selected_runtime = firebase_evidence[:remaining]
+        sources.extend(CorpusManager._lexical_sources(selected_hits, sources))
+        sources.extend(CorpusManager._firebase_sources(selected_runtime, sources))
+        return list(dict.fromkeys(sources))[:limit]
 
     async def _query_one_pass(
         self,
@@ -3840,13 +3914,18 @@ class CorpusManager:
             question=question,
         )
 
-        firebase_evidence = await self.firebase_knowledge.evidence_for(
-            question,
-            question_kind,
-            festival=festival,
+        definition_question = self._is_general_definition_question(question)
+        firebase_evidence = (
+            []
+            if definition_question
+            else await self.firebase_knowledge.evidence_for(
+                question,
+                question_kind,
+                festival=festival,
+            )
         )
         overview_subject = entity_overview_subject(question)
-        if overview_subject and festival is None:
+        if overview_subject and festival is None and not definition_question:
             previous_festival = max(1, current_festival() - 1)
             previous_evidence = await self.firebase_knowledge.evidence_for(
                 question,
@@ -3885,6 +3964,11 @@ class CorpusManager:
         system = SYSTEM_INSTRUCTION + "\n\n" + authority_instruction(question_kind)
         if festival is not None:
             system += f"\n対象は{festival}th。別年度を混ぜないぽん。"
+        elif definition_question:
+            system += (
+                f"\n現在の運営年度は{current_festival()}th。一般的な定義を先に説明し、"
+                "特定年度の例を現在情報のように混ぜないぽん。"
+            )
         if target_date is not None:
             system += f"\n対象日は{target_date.isoformat()}。別日を混ぜないぽん。"
         elif target_window is not None:
@@ -3926,7 +4010,11 @@ class CorpusManager:
             require_complete_model_output(response, operation="rag_one_pass")
             parsed = parse_model_answer((response.text or "").strip())
             answer = parsed.text
-            no_answer = not answer or parsed.status is AnswerStatus.NO_EVIDENCE
+            no_answer = (
+                not answer
+                or parsed.status is AnswerStatus.NO_EVIDENCE
+                or _legacy_missing_knowledge(answer)
+            )
 
             audit = self._response_grounding_audit(
                 response,
@@ -3974,9 +4062,12 @@ class CorpusManager:
 
             sources = [] if no_answer else list(audit.sources)
             if not no_answer:
-                sources.extend(self._lexical_sources(lexical_hits[:8], sources))
-                sources.extend(self._firebase_sources(firebase_evidence[:8], sources))
-                sources = list(dict.fromkeys(sources))
+                sources = self._selected_one_pass_sources(
+                    parsed,
+                    sources,
+                    lexical_hits,
+                    firebase_evidence,
+                )
                 sources = [source for source in sources if rendered_citation_is_safe(source)]
                 if not sources:
                     answer = "質問に直接答えられる参照元を確認できなかったぽん。"

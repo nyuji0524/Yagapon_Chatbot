@@ -2599,6 +2599,54 @@ async def test_final_reprocess_keeps_incremental_transcript_when_a_chunk_fails()
 
 
 @pytest.mark.asyncio
+async def test_final_reprocess_splits_only_output_truncated_audio(monkeypatch):
+    monkeypatch.setattr("bot.voice.FINAL_REPROCESS_MIN_SPLIT_BYTES", 4)
+    session = VoiceSession(SimpleNamespace(), 1, SimpleNamespace(), VoiceMode.LISTEN)
+    session.recording_sink = SimpleNamespace(
+        total_bytes=16,
+        read_chunks=Mock(side_effect=[{10: (b"abcdefghijklmnop", 16)}, {}]),
+        mark=Mock(),
+    )
+    calls = []
+
+    async def transcribe(audio, *_args, **_kwargs):
+        calls.append(audio)
+        if len(audio) > 8:
+            session._last_transcription_incomplete_reason = "MAX_TOKENS"
+            return None
+        return "Speaker 1: 前半" if audio.startswith(b"a") else "Speaker 1: 後半"
+
+    session._transcribe_audio = AsyncMock(side_effect=transcribe)
+    session._persist_transcript = AsyncMock(return_value=None)
+    session._checkpoint_state = AsyncMock()
+
+    assert await session._reprocess_complete_recording() is True
+    assert calls == [b"abcdefghijklmnop", b"abcdefgh", b"ijklmnop"]
+    assert session.transcript == [
+        "[Discord確定: User 10 / Speaker 1]: 前半",
+        "[Discord確定: User 10 / Speaker 2]: 後半",
+    ]
+    assert session._last_audio_len == {10: 16}
+
+
+@pytest.mark.asyncio
+async def test_final_reprocess_does_not_split_unrelated_failure(monkeypatch):
+    monkeypatch.setattr("bot.voice.FINAL_REPROCESS_MIN_SPLIT_BYTES", 4)
+    session = VoiceSession(SimpleNamespace(), 1, SimpleNamespace(), VoiceMode.LISTEN)
+    session.transcript = ["保存済み"]
+    session.recording_sink = SimpleNamespace(
+        total_bytes=16,
+        read_chunks=Mock(side_effect=[{10: (b"abcdefghijklmnop", 16)}]),
+        mark=Mock(),
+    )
+    session._transcribe_audio = AsyncMock(return_value=None)
+
+    assert await session._reprocess_complete_recording() is False
+    session._transcribe_audio.assert_awaited_once()
+    assert session.transcript == ["保存済み"]
+
+
+@pytest.mark.asyncio
 async def test_voice_session_passes_registered_voiceprints_to_final_diarization(
     monkeypatch,
 ):

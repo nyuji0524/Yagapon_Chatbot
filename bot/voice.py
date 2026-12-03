@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import discord
 from google import genai
 
+from bot.ai_completion import IncompleteModelOutput
 from bot.ai_models import generation_config, log_usage, response_model
 from bot.ai_retry import RateLimitCircuitBreaker, RateLimitExceeded, new_genai_client
 from bot.corpus import sensitive_request_response
@@ -58,6 +59,8 @@ CAPTURE_DURABILITY_TIMEOUT_SECONDS = 10
 CAPTURE_DAVE_READY_TIMEOUT_SECONDS = 15
 STOP_RECORDING_TIMEOUT_SECONDS = 10
 TRANSCRIPTION_CHUNK_BYTES_REALTIME = 5 * 1024 * 1024
+FINAL_REPROCESS_MIN_SPLIT_BYTES = 4 * 1024 * 1024
+FINAL_REPROCESS_MAX_SPLIT_DEPTH = 6
 TRANSCRIPTION_CHUNK_BYTES_LISTEN = 50 * 1024 * 1024
 FINAL_REPROCESS_CHUNK_BYTES = 50 * 1024 * 1024
 FINAL_REPROCESS_IO_TIMEOUT_SECONDS = 120
@@ -246,6 +249,7 @@ class VoiceSession:
         self.prefer_dedicated_transcription: bool | None = None
         self._stt_workers: set[asyncio.Future] = set()
         self._stt_request_lock = asyncio.Lock()
+        self._last_transcription_incomplete_reason: str | None = None
         self._starting = False
         self._start_owner_task: asyncio.Task | None = None
         self._start_done = asyncio.Event()
@@ -2865,6 +2869,7 @@ class VoiceSession:
         # different set of requests and must not leak into the replacement.
         self._diarized_speaker_labels = {}
         self._diarization_chunk_sequence = 0
+        formatted_chunk_id = 0
         await self._mark_recording_sink("final_reprocess_processing")
 
         timeline_segments = None
@@ -2933,7 +2938,7 @@ class VoiceSession:
             else:
                 timeline_batches = [[segment] for segment in timeline_segments]
 
-            for chunk_id, segments in enumerate(timeline_batches, start=1):
+            for segments in timeline_batches:
                 try:
                     audio_parts = [
                         await self._run_sink_worker(
@@ -2968,13 +2973,12 @@ class VoiceSession:
                         names.append(f"ほか{len(user_ids) - len(names)}トラック")
                     track_label_override = f"Discord混合: {' / '.join(names)}"
                     speaker = track_label_override
-                text = await self._transcribe_audio(
+                texts = await self._transcribe_final_audio(
                     audio_bytes,
                     speaker,
-                    diarization=True,
                     prefer_dedicated=self._prefer_dedicated_final_transcription(),
                 )
-                if text is None:
+                if texts is None:
                     self._diarized_speaker_labels = previous_diarized_labels
                     self._diarization_chunk_sequence = previous_chunk_sequence
                     self._transcription_failed = True
@@ -2988,16 +2992,18 @@ class VoiceSession:
                         offsets.get(segment.user_id, 0),
                         segment.end,
                     )
-                if text.strip():
-                    final_transcript.append(
-                        self._format_transcribed_text(
-                            user_id,
-                            text,
-                            diarized=True,
-                            chunk_id=chunk_id,
-                            track_label_override=track_label_override,
+                for text in texts:
+                    if text.strip():
+                        formatted_chunk_id += 1
+                        final_transcript.append(
+                            self._format_transcribed_text(
+                                user_id,
+                                text,
+                                diarized=True,
+                                chunk_id=formatted_chunk_id,
+                                track_label_override=track_label_override,
+                            )
                         )
-                    )
         else:
             strategy = "legacy-per-user"
             log.warning(
@@ -3019,13 +3025,12 @@ class VoiceSession:
                 progressed = False
                 for user_id, (audio_bytes, next_offset) in chunks.items():
                     speaker = self._speaker_label(user_id)
-                    text = await self._transcribe_audio(
+                    texts = await self._transcribe_final_audio(
                         audio_bytes,
                         speaker,
-                        diarization=True,
                         prefer_dedicated=self._prefer_dedicated_final_transcription(),
                     )
-                    if text is None:
+                    if texts is None:
                         self._diarized_speaker_labels = previous_diarized_labels
                         self._diarization_chunk_sequence = previous_chunk_sequence
                         self._transcription_failed = True
@@ -3036,8 +3041,17 @@ class VoiceSession:
                         return False
                     offsets[user_id] = next_offset
                     progressed = True
-                    if text.strip():
-                        final_transcript.append(self._format_transcribed_text(user_id, text, diarized=True))
+                    for text in texts:
+                        if text.strip():
+                            formatted_chunk_id += 1
+                            final_transcript.append(
+                                self._format_transcribed_text(
+                                    user_id,
+                                    text,
+                                    diarized=True,
+                                    chunk_id=formatted_chunk_id,
+                                )
+                            )
                 if not progressed:
                     self._diarized_speaker_labels = previous_diarized_labels
                     self._diarization_chunk_sequence = previous_chunk_sequence
@@ -3061,6 +3075,78 @@ class VoiceSession:
             transcript_complete=True,
         )
         return True
+
+    async def _transcribe_final_audio(
+        self,
+        audio_bytes: bytes,
+        speaker_name: str,
+        *,
+        prefer_dedicated: bool,
+        split_depth: int = 0,
+    ) -> list[str] | None:
+        """Transcribe final PCM, splitting only output-truncated requests.
+
+        Dense long-form speech can exceed the model's output token limit even
+        when the input audio remains below the upload-size limit. Retrying the
+        same payload cannot help, so split raw stereo PCM on a frame boundary.
+        Other failures (429, timeout, provider errors) keep the existing
+        recoverable failure semantics and preserve the source recording.
+        """
+        self._last_transcription_incomplete_reason = None
+        text = await self._transcribe_audio(
+            audio_bytes,
+            speaker_name,
+            diarization=True,
+            prefer_dedicated=prefer_dedicated,
+        )
+        if text is not None:
+            return [text]
+        if self._last_transcription_incomplete_reason != "MAX_TOKENS":
+            return None
+        if (
+            split_depth >= FINAL_REPROCESS_MAX_SPLIT_DEPTH
+            or len(audio_bytes) < FINAL_REPROCESS_MIN_SPLIT_BYTES * 2
+        ):
+            log.error(
+                "Transcription remains output-truncated at minimum split "
+                "guild=%s speaker=%s bytes=%s depth=%s",
+                self.guild_id,
+                speaker_name,
+                len(audio_bytes),
+                split_depth,
+            )
+            return None
+
+        # Discord receive PCM is 48 kHz, signed 16-bit, stereo: align the
+        # midpoint to its four-byte frame so neither child begins mid-sample.
+        midpoint = (len(audio_bytes) // 2) // 4 * 4
+        if midpoint <= 0 or midpoint >= len(audio_bytes):
+            return None
+        log.warning(
+            "Splitting output-truncated final transcription "
+            "guild=%s speaker=%s bytes=%s depth=%s",
+            self.guild_id,
+            speaker_name,
+            len(audio_bytes),
+            split_depth,
+        )
+        left = await self._transcribe_final_audio(
+            audio_bytes[:midpoint],
+            speaker_name,
+            prefer_dedicated=prefer_dedicated,
+            split_depth=split_depth + 1,
+        )
+        if left is None:
+            return None
+        right = await self._transcribe_final_audio(
+            audio_bytes[midpoint:],
+            speaker_name,
+            prefer_dedicated=prefer_dedicated,
+            split_depth=split_depth + 1,
+        )
+        if right is None:
+            return None
+        return [*left, *right]
 
     def _prefer_dedicated_final_transcription(self) -> bool:
         if self.prefer_dedicated_transcription is not None:
@@ -3178,6 +3264,7 @@ class VoiceSession:
     ) -> str | None:
         """Run one isolated STT request while ``_stt_request_lock`` is held."""
 
+        self._last_transcription_incomplete_reason = None
         try:
             vocabulary = []
             if self.bot and hasattr(self.bot, "config"):
@@ -3321,6 +3408,14 @@ class VoiceSession:
             )
             _transcription_rate_limiter.reset()
             return text
+        except IncompleteModelOutput as exc:
+            self._last_transcription_incomplete_reason = exc.finish_reason
+            log.error(
+                "Transcription output incomplete for %s: %s",
+                speaker_name,
+                exc.finish_reason,
+            )
+            return None
         except RateLimitExceeded:
             return None
         except TimeoutError:

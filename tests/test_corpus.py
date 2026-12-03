@@ -448,6 +448,38 @@ def test_data_contract_implementation_question_prefers_actual_code_over_docs():
     assert selected == [implementation]
 
 
+def test_capability_question_prefers_application_code_and_excludes_policy_pages():
+    policy = replace(
+        lexical_hit(
+            "privacy-policy",
+            score=2_000,
+            authority="repository_context",
+            source_type="source_code",
+            status="current",
+        ),
+        channel_name="Yagamifes_Web_2025:src/app/27/policy/yagasupport/page.tsx",
+    )
+    implementation = replace(
+        lexical_hit(
+            "support-router",
+            score=500,
+            authority="repository_context",
+            source_type="source_code",
+            status="current",
+        ),
+        channel_name="Yaga_Support:lib/router/app_router.dart",
+    )
+
+    selected = _select_lexical_context_hits(
+        [policy, implementation],
+        question_kind=QuestionKind.CAPABILITY,
+        limit=4,
+        question="やがサポートで利用できる機能を教えて",
+    )
+
+    assert selected == [implementation]
+
+
 def test_small_history_context_limit_does_not_replace_best_hit():
     implementation = lexical_hit(
         "implementation",
