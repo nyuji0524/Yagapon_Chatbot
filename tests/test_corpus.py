@@ -32,6 +32,7 @@ from bot.corpus import (
     evidence_confidence,
     generated_answer_is_sensitive,
     parse_model_answer,
+    redact_contact_literals,
     requires_comprehensive_answer,
     requires_comprehensive_recovery,
     requires_requirement_recovery,
@@ -8682,6 +8683,55 @@ async def test_one_pass_capability_search_is_scoped_to_named_product_repository(
     assert "support-main" in result.lexical_keys
     assert "web-policy" not in result.lexical_keys
     assert all("Yagamifes_Web_2025" not in source for source in result.citations)
+
+
+@pytest.mark.asyncio
+async def test_one_pass_capability_answer_redacts_incidental_contact_without_failing(
+    corpus_manager,
+    monkeypatch,
+):
+    monkeypatch.setenv("YAGAPON_RAG_ONE_PASS", "true")
+    support = replace(
+        lexical_hit(
+            "support-contact",
+            score=500,
+            authority="repository_context",
+            source_type="source_code",
+            status="current",
+        ),
+        channel_name="YagamiFes-IT/Yaga_Support:lib/pages/chat.dart",
+    )
+    corpus_manager.rag_store.query_terms = Mock(return_value=["やがサポート"])
+    corpus_manager.rag_store.search_exact = Mock(return_value=[support])
+    corpus_manager.firebase_knowledge.evidence_for = AsyncMock(return_value=[])
+    corpus_manager._client.aio.models.generate_content = AsyncMock(
+        return_value=SimpleNamespace(
+            text="問い合わせ機能は user@example.com へメールを送れるぽん。",
+            usage_metadata=None,
+            candidates=[],
+        )
+    )
+
+    result = await corpus_manager.query_with_trace(
+        "やがサポートで利用できる機能を教えて",
+        "fileSearchStores/test",
+        guild_id=1,
+        allow_unrestricted_conversations=True,
+    )
+
+    assert result.no_answer is False
+    assert "問い合わせ機能" in result.text
+    assert "user@example.com" not in result.text
+    assert "連絡先は省略" in result.text
+
+
+def test_contact_redaction_does_not_mask_credentials():
+    answer = "連絡先は user@example.com、token=real-secret-token-value だぽん。"
+
+    redacted = redact_contact_literals(answer)
+
+    assert "user@example.com" not in redacted
+    assert "token=real-secret-token-value" in redacted
 
 
 @pytest.mark.asyncio
