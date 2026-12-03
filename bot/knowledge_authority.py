@@ -35,6 +35,33 @@ CURRENT_IMPLEMENTATION_AUTHORITIES = {
     "repository_context",
 }
 
+_PRODUCT_REPOSITORY_ALIASES = (
+    (r"やがサポ(?:ート)?|Yaga[ _-]?Support", "YagamiFes-IT/Yaga_Support"),
+    (r"Yagamy|やがみー|ヤガミー|公式アプリ", "YagamiFes-IT/Yagamy"),
+    (
+        r"(?:矢上祭|公式)(?:Web|ウェブ)(?:サイト)?|Yagamifes[ _-]?Web",
+        "YagamiFes-IT/Yagamifes_Web_2025",
+    ),
+    (
+        r"おしゃべりやがぽん|Yagapon[ _-]?Chatbot",
+        "nyuji0524/Yagapon_Chatbot",
+    ),
+)
+
+
+def capability_repository(question: str) -> str | None:
+    """Resolve a named product to its current implementation repository.
+
+    This is a retrieval boundary, not an answer lookup.  Product names are
+    written differently in Japanese conversation and GitHub metadata; without
+    this normalization, a capability question can be answered from another
+    product that merely mentions the requested app.
+    """
+    for pattern, repository in _PRODUCT_REPOSITORY_ALIASES:
+        if re.search(pattern, question, re.IGNORECASE):
+            return repository
+    return None
+
 _HISTORICAL_FESTIVAL_CONTEXT = r"(?:第\s*)?\d{1,3}(?:th|回).{0,60}(?:では|当時)"
 
 

@@ -8633,6 +8633,58 @@ async def test_one_pass_combines_exact_firebase_and_file_search_once(
 
 
 @pytest.mark.asyncio
+async def test_one_pass_capability_search_is_scoped_to_named_product_repository(
+    corpus_manager,
+    monkeypatch,
+):
+    monkeypatch.setenv("YAGAPON_RAG_ONE_PASS", "true")
+    support = replace(
+        lexical_hit(
+            "support-main",
+            score=500,
+            authority="repository_context",
+            source_type="source_code",
+            status="current",
+        ),
+        channel_name="YagamiFes-IT/Yaga_Support:lib/main.dart",
+    )
+    unrelated = replace(
+        lexical_hit(
+            "web-policy",
+            score=1_000,
+            authority="repository_context",
+            source_type="source_code",
+            status="current",
+        ),
+        channel_name="YagamiFes-IT/Yagamifes_Web_2025:src/app/policy/page.tsx",
+    )
+    corpus_manager.rag_store.query_terms = Mock(return_value=["やがサポート"])
+    corpus_manager.rag_store.search_exact = Mock(return_value=[unrelated, support])
+    corpus_manager.firebase_knowledge.evidence_for = AsyncMock(return_value=[])
+    corpus_manager._client.aio.models.generate_content = AsyncMock(
+        return_value=SimpleNamespace(
+            text="やがサポートでは企画管理ができるぽん。",
+            usage_metadata=None,
+            candidates=[],
+        )
+    )
+
+    result = await corpus_manager.query_with_trace(
+        "やがサポートで利用できる機能を教えて",
+        "fileSearchStores/test",
+        guild_id=1,
+        allow_unrestricted_conversations=True,
+    )
+
+    request = corpus_manager._client.aio.models.generate_content.await_args.kwargs
+    metadata_filter = request["config"].tools[0].file_search.metadata_filter
+    assert 'repository = "YagamiFes-IT/Yaga_Support"' in metadata_filter
+    assert "support-main" in result.lexical_keys
+    assert "web-policy" not in result.lexical_keys
+    assert all("Yagamifes_Web_2025" not in source for source in result.citations)
+
+
+@pytest.mark.asyncio
 async def test_one_pass_rejects_grounding_from_hidden_discord_channel(
     corpus_manager,
     monkeypatch,
