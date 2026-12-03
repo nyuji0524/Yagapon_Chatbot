@@ -28,6 +28,7 @@ from google import genai
 
 from bot.config import ConfigManager
 from bot.corpus import CorpusManager
+from bot.evidence import evidence_class_for, product_id_for
 from bot.festival import current_festival, festival_number
 from bot.knowledge_publish import SENSITIVE_PATTERNS
 from bot.recording_priority import wait_for_recording_idle_async
@@ -2479,12 +2480,29 @@ def document_policy(
 
 
 def inferred_festival(path: str, text: str) -> int:
-    candidates = re.findall(r"(?<!\d)(2[4-9]|[3-9]\d)(?:th)?(?!\d)", path)
-    if candidates:
-        return int(candidates[0])
+    normalized_path = path.replace("\\", "/").strip("/")
+    # Only infer an edition from path segments that have an explicit annual
+    # meaning.  A bare number in a filename is commonly a document sequence
+    # (90-human-tasks.md, 91-test-data.md, ...) and must not become a festival.
+    annual_path_patterns = (
+        r"(?:^|/)years/(2[4-9]|[3-9]\d)th(?:/|$)",
+        r"(?:^|/)(2[4-9]|[3-9]\d)th(?:[-_. /]|$)",
+        r"(?:^|/)(?:festival|yagamy)/(2[4-9]|[3-9]\d)(?:/|$)",
+        r"(?:^|/)(?:src/)?app/(2[4-9]|[3-9]\d)(?:/|$)",
+    )
+    for pattern in annual_path_patterns:
+        match = re.search(pattern, normalized_path, flags=re.IGNORECASE)
+        if match:
+            candidate = int(match.group(1))
+            if 24 <= candidate <= current_festival() + 1:
+                return candidate
     # A collection literal is stronger than an incidental number in code.
     collection = re.search(r"(?:festival|yagamy)/([2-9]\d)(?:/|['\"`])", text)
-    return int(collection.group(1)) if collection else current_festival()
+    if collection:
+        candidate = int(collection.group(1))
+        if 24 <= candidate <= current_festival() + 1:
+            return candidate
+    return current_festival()
 
 
 def chunks_for(
@@ -2774,7 +2792,16 @@ def deployed_refs(path: Path) -> dict[str, str]:
     raw = os.environ.get("YAGAPON_SOURCE_DEPLOYED_REFS_JSON", "")
     if raw:
         try:
-            refs.update({str(key): str(value) for key, value in json.loads(raw).items()})
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise TypeError("deployed refs must be a JSON object")
+            for key, value in payload.items():
+                repository = str(key).strip()
+                commit = str(value).strip().lower()
+                if repository and re.fullmatch(r"[0-9a-f]{40}", commit):
+                    refs[repository] = commit
+                else:
+                    log.error("Ignoring invalid deployed source ref for %s", repository)
         except (ValueError, TypeError):
             log.error("Invalid YAGAPON_SOURCE_DEPLOYED_REFS_JSON; ignoring it")
     try:
@@ -2789,6 +2816,12 @@ def deployed_refs(path: Path) -> dict[str, str]:
 
 
 def metadata_for(chunk: SourceChunk, guild_id: int, digest: str) -> list[dict]:
+    classification_input = {
+        "repository": chunk.repository,
+        "source_type": chunk.source_type,
+        "authority": chunk.authority,
+        "status": chunk.status,
+    }
     metadata = [
         {"key": "source", "string_value": "github_source"},
         {"key": "source_type", "string_value": chunk.source_type},
@@ -2796,6 +2829,11 @@ def metadata_for(chunk: SourceChunk, guild_id: int, digest: str) -> list[dict]:
         {"key": "guild_id", "string_value": str(guild_id)},
         {"key": "status", "string_value": chunk.status},
         {"key": "authority", "string_value": chunk.authority},
+        {"key": "product_id", "string_value": product_id_for(classification_input)},
+        {
+            "key": "evidence_class",
+            "string_value": evidence_class_for(classification_input).value,
+        },
         {"key": "access_scope", "string_value": chunk.access_scope},
         {"key": "document_key", "string_value": chunk.key},
         {"key": "channel_name", "string_value": f"{chunk.repository}:{chunk.path}"[:500]},
@@ -2820,6 +2858,49 @@ def metadata_for(chunk: SourceChunk, guild_id: int, digest: str) -> list[dict]:
             {"key": "change_status", "string_value": chunk.change_status[:500]}
         )
     return metadata
+
+
+def source_metadata_quality(
+    remote_documents: list[dict],
+    configured_repositories: set[str],
+) -> dict[str, object]:
+    """Summarize source-index metadata defects without mutating the store."""
+    relevant = [
+        item
+        for item in remote_documents
+        if str(item.get("metadata", {}).get("repository") or "")
+        in configured_repositories
+    ]
+    missing_access_scope = 0
+    missing_product_id = 0
+    missing_evidence_class = 0
+    suspicious_festivals: dict[str, int] = {}
+    maximum_expected = current_festival() + 1
+    for item in relevant:
+        metadata = item.get("metadata", {})
+        if not str(metadata.get("access_scope") or "").strip():
+            missing_access_scope += 1
+        if not str(metadata.get("product_id") or "").strip():
+            missing_product_id += 1
+        if not str(metadata.get("evidence_class") or "").strip():
+            missing_evidence_class += 1
+        festival = metadata.get("festival")
+        if festival in (None, ""):
+            continue
+        try:
+            festival_number_value = int(float(str(festival)))
+        except (TypeError, ValueError, OverflowError):
+            festival_number_value = -1
+        if festival_number_value < 24 or festival_number_value > maximum_expected:
+            key = str(festival)
+            suspicious_festivals[key] = suspicious_festivals.get(key, 0) + 1
+    return {
+        "documents": len(relevant),
+        "missing_access_scope": missing_access_scope,
+        "missing_product_id": missing_product_id,
+        "missing_evidence_class": missing_evidence_class,
+        "suspicious_festivals": dict(sorted(suspicious_festivals.items())),
+    }
 
 
 def repository_manifest_digest(repository: Repository) -> str:
@@ -3124,6 +3205,10 @@ async def sync_once(args) -> dict:
         if corpus is None
         else await corpus.list_remote_documents(store_name)
     )
+    metadata_quality_before = source_metadata_quality(
+        remote_documents,
+        configured_repositories,
+    )
     remote_names = {item["name"] for item in remote_documents}
     local_remote_names = (
         None
@@ -3299,7 +3384,7 @@ async def sync_once(args) -> dict:
                     chunk,
                     digest,
                     previous,
-                    corpus.rag_store.get_document(chunk.key),
+                    corpus.rag_store.get_document_snapshot(chunk.key),
                 )
             )
 
@@ -3615,6 +3700,7 @@ async def sync_once(args) -> dict:
                 )
         state["documents"].pop(key)
         removed += 1
+    metadata_quality_after = metadata_quality_before
     if not args.dry_run:
         # Remove only source-index documents for repositories owned by this
         # manifest. Discord, meeting and builtin records are never touched.
@@ -3625,6 +3711,10 @@ async def sync_once(args) -> dict:
             if value.get("repository") in configured_repositories
         }
         refreshed = await corpus.list_remote_documents(store_name)
+        metadata_quality_after = source_metadata_quality(
+            refreshed,
+            configured_repositories,
+        )
         orphan_names = []
         for item in refreshed:
             metadata = item["metadata"]
@@ -3657,6 +3747,9 @@ async def sync_once(args) -> dict:
         "skipped": skipped,
         "history_commits_selected": history_selected,
         "history_commits_remaining": history_remaining,
+        "metadata_quality_before": metadata_quality_before,
+        "metadata_quality_after": metadata_quality_after,
+        "deployed_ref_repositories": sorted(deployed),
     }
 
 

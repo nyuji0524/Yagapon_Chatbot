@@ -116,6 +116,8 @@ _FILE_SEARCH_METADATA_PRIORITY = (
     "schema",
     "status",
     "authority",
+    "product_id",
+    "evidence_class",
     "festival",
     "channel_name",
     "category_name",

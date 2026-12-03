@@ -14,12 +14,14 @@ Every source is normalized into an `EvidenceChunk` before retrieval:
 - `chunk_id`
 - `text`
 - `title` / `source_url`
-- `product_id`
+- `product_ids[]`（互換用の主`product_id`も保持）
 - `evidence_class`
+- 元の`authority` / `status` / `deployment_status`
 - `festival`
 - `valid_from` / `valid_to`
 - `access_scope`
 - `repository` / `commit`
+- `source_path` / `start_line` / `end_line`
 - `content_hash`
 
 The application owns the chunk boundary. SQLite FTS and File Search must index
@@ -38,9 +40,24 @@ unchanged chunk moves within a document.
 
 ## Products and evidence classes
 
-`product_id` is assigned during ingestion from explicit metadata or a central
-repository-to-product mapping. Retrieval must not infer product ownership from
-an answer-time regular expression.
+`product_ids[]` is assigned during ingestion from explicit metadata, a central
+repository-to-product mapping, and source-level tags. Discord, minutes, and
+Knowledge may belong to several products. Retrieval must not reduce a
+comparison question to the first matching repository.
+
+SQLite stores these tags in `evidence_chunk_products_v2`, not only as a JSON
+field. Stage 2 should fan a multi-product chunk out to one File Search document
+per `(chunk_id, product_id)` and deduplicate returned hits by `chunk_id`; this
+keeps exact product filters without duplicating answer evidence.
+
+`evidence_class` is the compact answer-facing category. It does not replace the
+original `authority` and `status`: both remain on every chunk, together with a
+derived `deployment_status`, so deployed code can outrank main and historical
+records can be excluded from current-spec answers.
+
+ACL normalization is fail closed. Missing or invalid `access_scope`, including
+`channel` without a trusted `channel_id`, becomes `unknown` and is not eligible
+for ordinary retrieval. It is never promoted to guild visibility by default.
 
 The answer-facing evidence classes are:
 
@@ -77,6 +94,10 @@ one scope. It is not forced into one mutually exclusive question category.
   rows in the same transaction.
 - Keep the production answer path and current File Search uploads unchanged.
 - Expose v2 rows for migration audits.
+- Snapshot and restore v2 rows themselves during generation rollback; never
+  reconstruct product/repository/commit metadata from the narrower legacy row.
+- Include validity periods and chunk-level source line ranges in the future
+  File Search metadata contract.
 
 This stage is safe to deploy because no answer is served from the new index.
 Existing documents enter v2 as their normal ingestion/refresh runs; the final

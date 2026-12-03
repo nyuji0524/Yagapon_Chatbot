@@ -69,7 +69,7 @@ def test_upsert_parallel_records_common_evidence_chunks(tmp_path):
     assert [chunk["ordinal"] for chunk in chunks] == list(range(len(chunks)))
     assert {chunk["evidence_class"] for chunk in chunks} == {"raw_record"}
     assert {chunk["product_id"] for chunk in chunks} == {"committee_operations"}
-    assert {chunk["schema"] for chunk in chunks} == {"evidence-v1"}
+    assert {chunk["schema"] for chunk in chunks} == {"evidence-v2"}
 
     stable_ids = [chunk["chunk_id"] for chunk in chunks]
     store.upsert_document("documents/evidence-new", body, evidence_metadata)
@@ -563,6 +563,45 @@ def test_restore_document_snapshots_replaces_partial_generation_atomically(tmp_p
     assert store.get_document("doc-28") is None
     assert store.list_evidence_chunks("doc-27")[0]["text"] == "old body"
     assert store.list_evidence_chunks("doc-28") == []
+
+
+def test_complete_snapshot_restores_all_evidence_metadata_losslessly(tmp_path):
+    store = RagStore(tmp_path / "rag.sqlite3")
+    original_metadata = metadata(28) + [
+        {"key": "repository", "string_value": "YagamiFes-IT/Yaga_Support"},
+        {"key": "commit_sha", "string_value": "abc123"},
+        {"key": "source_type", "string_value": "source_code"},
+        {"key": "authority", "string_value": "deployed_implementation"},
+        {"key": "status", "string_value": "deployed"},
+        {"key": "source_path", "string_value": "lib/features.dart"},
+        {"key": "start_line", "numeric_value": 10},
+        {"key": "end_line", "numeric_value": 80},
+        {
+            "key": "product_ids",
+            "string_value": "yaga_support,firebase_backend",
+        },
+    ]
+    store.upsert_document("documents/original", "class Feature {}", original_metadata)
+    snapshot = store.get_document_snapshot("doc-28")
+    before = store.list_evidence_chunks("doc-28")
+
+    store.upsert_document("documents/replacement", "replacement", metadata(28))
+    store.restore_document_snapshots(["doc-28"], [snapshot])
+
+    assert store.list_evidence_chunks("doc-28") == before
+    restored = store.list_evidence_chunks("doc-28")[0]
+    assert restored["product_id"] == "yaga_support"
+    assert json.loads(restored["product_ids_json"]) == [
+        "yaga_support",
+        "firebase_backend",
+    ]
+    assert restored["repository"] == "YagamiFes-IT/Yaga_Support"
+    assert restored["commit_sha"] == "abc123"
+    assert restored["deployment_status"] == "deployed"
+    assert {item["product_id"] for item in store.list_evidence_products("doc-28")} == {
+        "yaga_support",
+        "firebase_backend",
+    }
 
 
 def test_exact_search_honors_calendar_date_filter(tmp_path):

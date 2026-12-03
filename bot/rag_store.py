@@ -217,7 +217,11 @@ class RagStore:
                     title TEXT NOT NULL,
                     source_url TEXT NOT NULL,
                     product_id TEXT NOT NULL,
+                    product_ids_json TEXT NOT NULL,
                     evidence_class TEXT NOT NULL,
+                    authority TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    deployment_status TEXT NOT NULL,
                     festival INTEGER,
                     valid_from TEXT NOT NULL,
                     valid_to TEXT NOT NULL,
@@ -226,6 +230,9 @@ class RagStore:
                     channel_id INTEGER,
                     repository TEXT NOT NULL,
                     commit_sha TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    start_line INTEGER,
+                    end_line INTEGER,
                     content_hash TEXT NOT NULL,
                     schema TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -235,6 +242,18 @@ class RagStore:
                     ON evidence_chunks_v2(document_key);
                 CREATE INDEX IF NOT EXISTS evidence_chunks_v2_scope
                     ON evidence_chunks_v2(product_id, evidence_class, festival);
+                CREATE TABLE IF NOT EXISTS evidence_chunk_products_v2 (
+                    chunk_id TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    PRIMARY KEY(chunk_id, product_id)
+                );
+                CREATE INDEX IF NOT EXISTS evidence_chunk_products_v2_product
+                    ON evidence_chunk_products_v2(product_id, chunk_id);
+                CREATE TRIGGER IF NOT EXISTS evidence_chunk_products_v2_after_delete
+                AFTER DELETE ON evidence_chunks_v2 BEGIN
+                    DELETE FROM evidence_chunk_products_v2
+                    WHERE chunk_id = old.chunk_id;
+                END;
                 CREATE VIRTUAL TABLE IF NOT EXISTS evidence_chunks_v2_fts USING fts5(
                     text,
                     content='evidence_chunks_v2',
@@ -365,6 +384,34 @@ class RagStore:
                     connection.execute(
                         f"ALTER TABLE documents ADD COLUMN {column} {sql_type}"
                     )
+
+            evidence_columns = {
+                str(row["name"])
+                for row in connection.execute(
+                    "PRAGMA table_info(evidence_chunks_v2)"
+                ).fetchall()
+            }
+            evidence_migrations = {
+                "product_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+                "authority": "TEXT NOT NULL DEFAULT 'unknown'",
+                "status": "TEXT NOT NULL DEFAULT 'unknown'",
+                "deployment_status": "TEXT NOT NULL DEFAULT 'not_applicable'",
+                "source_path": "TEXT NOT NULL DEFAULT ''",
+                "start_line": "INTEGER",
+                "end_line": "INTEGER",
+            }
+            for column, sql_type in evidence_migrations.items():
+                if column not in evidence_columns:
+                    connection.execute(
+                        f"ALTER TABLE evidence_chunks_v2 ADD COLUMN {column} {sql_type}"
+                    )
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO evidence_chunk_products_v2 (chunk_id, product_id)
+                SELECT chunk_id, product_id FROM evidence_chunks_v2
+                WHERE coalesce(product_id, '') != ''
+                """
+            )
 
             # ``category`` is the original category-name field.  Keep it in
             # sync with the explicit lineage name so existing databases and
@@ -627,6 +674,15 @@ class RagStore:
     ) -> None:
         """Atomically mirror a legacy document into the inactive v2 index."""
         connection.execute(
+            """
+            DELETE FROM evidence_chunk_products_v2
+            WHERE chunk_id IN (
+                SELECT chunk_id FROM evidence_chunks_v2 WHERE document_key = ?
+            )
+            """,
+            (document_key,),
+        )
+        connection.execute(
             "DELETE FROM evidence_chunks_v2 WHERE document_key = ?",
             (document_key,),
         )
@@ -634,10 +690,11 @@ class RagStore:
             """
             INSERT INTO evidence_chunks_v2 (
                 chunk_id, document_key, ordinal, text, title, source_url,
-                product_id, evidence_class, festival, valid_from, valid_to,
+                product_id, product_ids_json, evidence_class, authority, status,
+                deployment_status, festival, valid_from, valid_to,
                 access_scope, guild_id, channel_id, repository, commit_sha,
-                content_hash, schema, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                source_path, start_line, end_line, content_hash, schema, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 (
@@ -648,7 +705,11 @@ class RagStore:
                     chunk.title,
                     chunk.source_url,
                     chunk.product_id,
+                    json.dumps(chunk.product_ids, ensure_ascii=False),
                     chunk.evidence_class.value,
+                    chunk.authority,
+                    chunk.status,
+                    chunk.deployment_status,
                     chunk.festival,
                     chunk.valid_from,
                     chunk.valid_to,
@@ -657,11 +718,25 @@ class RagStore:
                     chunk.channel_id,
                     chunk.repository,
                     chunk.commit,
+                    chunk.source_path,
+                    chunk.start_line,
+                    chunk.end_line,
                     chunk.content_hash,
                     EVIDENCE_SCHEMA,
                     now,
                 )
                 for chunk in chunks
+            ),
+        )
+        connection.executemany(
+            """
+            INSERT INTO evidence_chunk_products_v2 (chunk_id, product_id)
+            VALUES (?, ?)
+            """,
+            (
+                (chunk.chunk_id, product_id)
+                for chunk in chunks
+                for product_id in chunk.product_ids
             ),
         )
 
@@ -672,6 +747,21 @@ class RagStore:
                 """
                 SELECT * FROM evidence_chunks_v2
                 WHERE document_key = ? ORDER BY ordinal
+                """,
+                (document_key,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_evidence_products(self, document_key: str) -> list[dict]:
+        """Expose normalized many-to-many product tags for migration audits."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT product.chunk_id, product.product_id
+                FROM evidence_chunk_products_v2 AS product
+                JOIN evidence_chunks_v2 AS chunk USING (chunk_id)
+                WHERE chunk.document_key = ?
+                ORDER BY chunk.ordinal, product.product_id
                 """,
                 (document_key,),
             ).fetchall()
@@ -937,6 +1027,26 @@ class RagStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
+    def get_document_snapshot(self, document_key: str) -> dict | None:
+        """Capture the legacy row and exact v2 rows for lossless rollback."""
+        with self._lock, self._connect() as connection:
+            document = connection.execute(
+                "SELECT * FROM documents WHERE document_key = ?", (document_key,)
+            ).fetchone()
+            if document is None:
+                return None
+            evidence_rows = connection.execute(
+                """
+                SELECT * FROM evidence_chunks_v2
+                WHERE document_key = ? ORDER BY ordinal
+                """,
+                (document_key,),
+            ).fetchall()
+        return {
+            "document": dict(document),
+            "evidence_chunks": [dict(row) for row in evidence_rows],
+        }
+
     def restore_document_snapshots(
         self,
         document_keys: list[str] | tuple[str, ...],
@@ -955,7 +1065,11 @@ class RagStore:
         if not keys:
             return
         allowed_keys = set(keys)
-        rows = tuple(snapshot for snapshot in snapshots if snapshot is not None)
+        raw_snapshots = tuple(snapshot for snapshot in snapshots if snapshot is not None)
+        rows = tuple(
+            snapshot.get("document", snapshot)
+            for snapshot in raw_snapshots
+        )
         if any(str(row.get("document_key") or "") not in allowed_keys for row in rows):
             raise ValueError("Snapshot document key is outside the restore set")
 
@@ -997,7 +1111,52 @@ class RagStore:
                 f"VALUES ({value_placeholders})",
                 (tuple(row.get(column) for column in columns) for row in rows),
             )
-            for row in rows:
+            connection.execute(
+                f"DELETE FROM evidence_chunk_products_v2 WHERE chunk_id IN "  # noqa: S608
+                f"(SELECT chunk_id FROM evidence_chunks_v2 "
+                f"WHERE document_key IN ({placeholders}))",
+                keys,
+            )
+            connection.execute(
+                f"DELETE FROM evidence_chunks_v2 WHERE document_key IN ({placeholders})",  # noqa: S608
+                keys,
+            )
+            evidence_columns = tuple(
+                str(row["name"])
+                for row in connection.execute(
+                    "PRAGMA table_info(evidence_chunks_v2)"
+                ).fetchall()
+            )
+            evidence_placeholders = ",".join("?" for _ in evidence_columns)
+            for snapshot, row in zip(raw_snapshots, rows, strict=True):
+                exact_chunks = snapshot.get("evidence_chunks") if "document" in snapshot else None
+                if exact_chunks is not None:
+                    connection.executemany(
+                        f"INSERT INTO evidence_chunks_v2 ({','.join(evidence_columns)}) "  # noqa: S608
+                        f"VALUES ({evidence_placeholders})",
+                        (
+                            tuple(chunk.get(column) for column in evidence_columns)
+                            for chunk in exact_chunks
+                        ),
+                    )
+                    connection.executemany(
+                        """
+                        INSERT INTO evidence_chunk_products_v2 (chunk_id, product_id)
+                        VALUES (?, ?)
+                        """,
+                        (
+                            (str(chunk.get("chunk_id") or ""), product_id)
+                            for chunk in exact_chunks
+                            for product_id in (
+                                json.loads(str(chunk.get("product_ids_json") or "[]"))
+                                or [str(chunk.get("product_id") or "")]
+                            )
+                            if product_id
+                        ),
+                    )
+                    continue
+                # Backward-compatible path for callers that captured only a
+                # legacy row. Source generation uses get_document_snapshot().
                 document_key = str(row.get("document_key") or "")
                 body = str(row.get("body") or "")
                 self._replace_evidence_chunks(

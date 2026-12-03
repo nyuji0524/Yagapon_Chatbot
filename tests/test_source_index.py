@@ -36,6 +36,7 @@ from source_index.__main__ import (
     safe_source_path,
     select_history_commits,
     source_history_settings,
+    source_metadata_quality,
     source_upload_concurrency,
     stale_managed_document_keys,
     state_entry_matches_chunk,
@@ -836,6 +837,8 @@ def test_source_chunk_has_commit_pinned_url_and_authority_metadata():
     assert chunk.festival == 28
     assert chunk.source_url.endswith("#L1-L2")
     assert values["authority"] == "deployed_implementation"
+    assert values["product_id"] == "firebase_backend"
+    assert values["evidence_class"] == "current_implementation"
     assert values["status"] == "deployed"
     assert values["access_scope"] == "guild"
     assert values["schema"] == f"source-v{SOURCE_POLICY_VERSION}"
@@ -870,6 +873,29 @@ def test_source_without_year_uses_current_operating_year(monkeypatch):
     monkeypatch.setattr("source_index.__main__.current_festival", lambda: 28)
 
     assert inferred_festival("bot/corpus.py", "plain source") == 28
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "expected"),
+    [
+        ("years/27th/decisions/example.md", "本文", 27),
+        ("docs/27th-map-data.md", "本文", 27),
+        ("src/app/27/news/page.tsx", "本文", 27),
+        ("lib/firestore.dart", 'collection("festival/27/events")', 27),
+        ("docs/ai/90-human-tasks.md", "本文", 28),
+        ("docs/91-test-data.md", "本文", 28),
+        ("test/example.dart", 'collection("festival/99/events")', 28),
+    ],
+)
+def test_festival_inference_uses_only_explicit_plausible_annual_context(
+    monkeypatch,
+    path,
+    text,
+    expected,
+):
+    monkeypatch.setattr("source_index.__main__.current_festival", lambda: 28)
+
+    assert inferred_festival(path, text) == expected
 
 
 def test_chunks_use_one_festival_for_the_whole_source_file(monkeypatch):
@@ -1640,6 +1666,54 @@ def test_unreadable_release_metadata_is_non_fatal(tmp_path, monkeypatch):
     monkeypatch.setattr("pathlib.Path.exists", denied)
 
     assert deployed_refs(release) == {}
+
+
+def test_deployed_refs_accept_only_exact_commit_shas(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "YAGAPON_SOURCE_DEPLOYED_REFS_JSON",
+        json.dumps(
+            {
+                "YagamiFes-IT/Yaga_Support": "A" * 40,
+                "YagamiFes-IT/Yagamy": "main",
+                "": "b" * 40,
+            }
+        ),
+    )
+
+    assert deployed_refs(tmp_path / "missing.json") == {
+        "YagamiFes-IT/Yaga_Support": "a" * 40,
+    }
+
+
+def test_source_metadata_quality_reports_missing_and_suspicious_values(monkeypatch):
+    monkeypatch.setattr("source_index.__main__.current_festival", lambda: 28)
+    repositories = {"YagamiFes-IT/Yaga_Support"}
+    documents = [
+        {
+            "metadata": {
+                "repository": "YagamiFes-IT/Yaga_Support",
+                "festival": 90,
+            }
+        },
+        {
+            "metadata": {
+                "repository": "YagamiFes-IT/Yaga_Support",
+                "festival": 28,
+                "access_scope": "guild",
+                "product_id": "yaga_support",
+                "evidence_class": "current_implementation",
+            }
+        },
+        {"metadata": {"repository": "someone/else", "festival": 99}},
+    ]
+
+    assert source_metadata_quality(documents, repositories) == {
+        "documents": 2,
+        "missing_access_scope": 1,
+        "missing_product_id": 1,
+        "missing_evidence_class": 1,
+        "suspicious_festivals": {"90": 1},
+    }
 
 
 def test_source_upload_concurrency_is_bounded(monkeypatch):
