@@ -1104,7 +1104,9 @@ SYSTEM_INSTRUCTION = (
     "現在の状態は新しい正式資料・実装・Firebaseを優先し、過去の経緯は当時の記録として扱うぽん。\n\n"
     "システムやアプリの機能を聞かれたら、プライバシーポリシーや利用規約ではなく、"
     "本体の現在の画面・ルーター・サービス実装から確認するぽん。"
-    "詳細を確認できないと結論する前に、実装資料を検索するぽん。\n\n"
+    "詳細を確認できないと結論する前に、実装資料を検索するぽん。"
+    "機能説明では、実装中に含まれるメールアドレスや電話番号そのものは出力せず、"
+    "『問い合わせ機能』のように役割だけを説明するぽん。\n\n"
     "まず質問への結論や概要を自然な文章で説明し、名称・選択肢・手順など列挙が有効な部分だけ"
     "箇条書きを使うぽん。見出しや箇条書きを機械的に作らないぽん。"
     "検索断片を貼り付けず、関係する情報を統合して読みやすい回答にするぽん。"
@@ -1205,6 +1207,18 @@ _CONTACT_EMAIL = re.compile(
 _CONTACT_PHONE = re.compile(
     r"(?<!\d)0\d{1,4}[-‐‑‒–—―ー− \t]\d{1,4}[-‐‑‒–—―ー− \t]\d{3,4}(?!\d)"
 )
+
+
+def redact_contact_literals(answer: str) -> str:
+    """Remove contact literals when they are incidental to an answer.
+
+    Capability questions need to explain that an inquiry action exists, not
+    disclose the address embedded in its implementation.  Credential-like
+    content is intentionally not changed here and remains fail-closed in the
+    sensitive-answer check.
+    """
+    redacted = _CONTACT_EMAIL.sub("（連絡先は省略）", answer)
+    return _CONTACT_PHONE.sub("（連絡先は省略）", redacted)
 _PLACEHOLDER_SECRET_TERMS = (
     "example",
     "placeholder",
@@ -4062,6 +4076,9 @@ class CorpusManager:
                 )
                 answer = "権限のある範囲で安全に確認できる根拠が不足しているぽん。"
                 no_answer = True
+
+            if question_kind is QuestionKind.CAPABILITY and not no_answer:
+                answer = redact_contact_literals(answer)
 
             # A small model can occasionally decline despite receiving useful
             # exact/Firebase records. Do not pay for a second generation: show
