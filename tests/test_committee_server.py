@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -737,14 +738,17 @@ async def test_officer_approval_requires_officer_role_before_backend_decision():
     assert "役員ロールが見つからない" in response.send_message.await_args.args[0]
 
 
-@pytest.mark.asyncio
-async def test_local_position_approval_skips_backend_and_updates_discord():
+@pytest.fixture
+def local_position_application(tmp_path):
+    from bot.config import ConfigManager
+
     applicant = SimpleNamespace(id=20, roles=[], edit=AsyncMock(), send=AsyncMock())
     project_leader = SimpleNamespace(id=30, name="企画長")
     guild = SimpleNamespace(
         id=10,
         roles=[project_leader],
         get_member=lambda member_id: applicant if member_id == 20 else None,
+        fetch_member=AsyncMock(return_value=applicant),
         get_role=lambda role_id: project_leader if role_id == 30 else None,
     )
     embed = discord.Embed(title="企画長申請")
@@ -756,10 +760,7 @@ async def test_local_position_approval_skips_backend_and_updates_discord():
         decide_application=AsyncMock(),
         acknowledge_decision=AsyncMock(),
     )
-    config = SimpleNamespace(
-        get_members=lambda _guild_id: {},
-        set_members=AsyncMock(),
-    )
+    config = ConfigManager(tmp_path / "config.json")
     message = SimpleNamespace(embeds=[embed], edit=AsyncMock())
     interaction = SimpleNamespace(
         user=SimpleNamespace(
@@ -774,12 +775,69 @@ async def test_local_position_approval_skips_backend_and_updates_discord():
         client=SimpleNamespace(committee_backend=backend, config=config),
     )
 
+    return interaction, applicant
+
+
+@pytest.mark.asyncio
+async def test_local_position_approval_skips_backend_and_updates_discord(local_position_application):
+    interaction, applicant = local_position_application
     await _handle_position_request(interaction, approve=True)
 
-    backend.decide_application.assert_not_awaited()
-    backend.acknowledge_decision.assert_not_awaited()
+    interaction.client.committee_backend.decide_application.assert_not_awaited()
+    interaction.client.committee_backend.acknowledge_decision.assert_not_awaited()
     applicant.edit.assert_awaited_once()
-    config.set_members.assert_awaited_once()
-    message.edit.assert_awaited_once()
-    saved_record = config.set_members.await_args.args[1]["20"]
+    interaction.message.edit.assert_awaited_once()
+    saved_record = interaction.client.config.get_members(10)["20"]
     assert saved_record["firebase_role_sync_queue"][0]["role"] == "企画長"
+
+
+@pytest.mark.asyncio
+async def test_local_rejection_cannot_overtake_an_inflight_approval(local_position_application):
+    interaction, applicant = local_position_application
+    editing = asyncio.Event()
+    rejected = asyncio.Event()
+
+    async def edit(**_):
+        editing.set()
+        await rejected.wait()
+
+    applicant.edit.side_effect = edit
+    rejection = SimpleNamespace(**vars(interaction))
+
+    async def defer_rejection(**_):
+        rejected.set()
+
+    rejection.response = SimpleNamespace(defer=defer_rejection)
+    rejection.followup = SimpleNamespace(send=AsyncMock())
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        tasks.create_task(_handle_position_request(interaction, approve=True))
+        await editing.wait()
+        tasks.create_task(_handle_position_request(rejection, approve=False))
+
+    interaction.message.edit.assert_awaited_once()
+    assert "確定" in rejection.followup.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_failed_local_role_update_can_retry_after_restart(local_position_application, tmp_path):
+    from bot.config import ConfigManager
+
+    interaction, applicant = local_position_application
+    applicant.edit.side_effect = discord.Forbidden(
+        SimpleNamespace(status=403, reason="Forbidden"), "role hierarchy",
+    )
+    await _handle_position_request(interaction, approve=True)
+    interaction.message.edit.assert_not_awaited()
+    assert "もう一度" in interaction.followup.send.await_args.args[0]
+
+    interaction.client.config = ConfigManager(tmp_path / "config.json")
+    decision = interaction.client.config.get_local_position_decision(10, "local-test")
+    assert decision["approved"] is True and decision["applied"] is False
+    interaction.user.id = 100
+    applicant.edit.side_effect = None
+    await _handle_position_request(interaction, approve=True)
+
+    assert applicant.edit.await_count == 2
+    interaction.message.edit.assert_awaited_once()
+    saved_record = interaction.client.config.get_members(10)["20"]
+    assert saved_record["firebase_role_sync_queue"][0]["approved_by_discord_id"] == "99"
