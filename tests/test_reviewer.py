@@ -161,7 +161,8 @@ def test_review_payload_discards_unsubstantiated_summary_when_no_findings_surviv
 
     assert "重大な欠落" not in payload["body"]
     assert "有効なインライン指摘はありませんでしたぽん。" in payload["body"]
-    assert "✅ LGTM" in payload["body"]
+    assert "✅ LGTM" not in payload["body"]
+    assert "要確認" in payload["body"]
 
 
 def test_review_payload_does_not_duplicate_model_supplied_severity_labels():

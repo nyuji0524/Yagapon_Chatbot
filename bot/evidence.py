@@ -12,9 +12,10 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Iterable, Mapping
+from typing import Mapping
 
 EVIDENCE_SCHEMA = "evidence-v2"
 MIN_CHUNK_TOKENS = 300
@@ -249,87 +250,58 @@ _STRUCTURAL_BOUNDARY = re.compile(
 
 
 def _strip_transport_header(text: str, source_type: str) -> str:
-    if source_type not in {"source_code", "knowledge_repository"}:
-        return text.strip()
-    lines = text.splitlines()
-    if not lines or " DATA " not in f" {lines[0]} ":
-        return text.strip()
-    for index, line in enumerate(lines[:20]):
+    if source_type in {"source_code", "knowledge_repository"}:
+        header, separator, body = text.partition("\n\n")
+        if separator and header.startswith(("SOURCE CODE DATA ", "KNOWLEDGE REPOSITORY DATA ")):
+            return body
+    return text
+
+
+def _source_spans(text: str) -> list[tuple[int, int]]:
+    """Return chunk offsets in the original body without rewriting whitespace."""
+    boundaries = [0]
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        if _STRUCTURAL_BOUNDARY.match(line.strip()):
+            boundaries.append(offset)
+        offset += len(line)
         if not line.strip():
-            return "\n".join(lines[index + 1 :]).strip()
-    return text.strip()
+            boundaries.append(offset)
+    boundaries.append(len(text))
 
-
-def _semantic_units(text: str) -> list[str]:
-    """Split at headings/declarations first, then preserve paragraph context."""
-    lines = text.splitlines()
-    units: list[list[str]] = []
-    current: list[str] = []
-    for line in lines:
-        boundary = bool(_STRUCTURAL_BOUNDARY.match(line.strip()))
-        if boundary and current:
-            units.append(current)
-            current = []
-        current.append(line)
-        if not line.strip() and current:
-            units.append(current)
-            current = []
-    if current:
-        units.append(current)
-    return ["\n".join(unit).strip() for unit in units if "".join(unit).strip()]
-
-
-def _hard_split(text: str, maximum: int) -> list[str]:
-    if estimate_tokens(text) <= maximum:
-        return [text]
-    pieces = re.split(r"(?<=[。！？.!?])\s*|\n", text)
-    result: list[str] = []
-    current = ""
-    for piece in pieces:
-        piece = piece.strip()
-        if not piece:
+    units = []
+    for start, end in zip(boundaries, boundaries[1:]):
+        segment = text[start:end]
+        if not segment.strip():
             continue
-        candidate = f"{current}\n{piece}".strip()
-        if current and estimate_tokens(candidate) > maximum:
-            result.append(current)
-            current = piece
-        else:
-            current = candidate
-        while estimate_tokens(current) > maximum:
-            # Character fallback is rare (minified/generated input). Binary
-            # search keeps the token estimate under the common contract.
-            low, high = 1, len(current)
+        start += len(segment) - len(segment.lstrip())
+        end -= len(segment) - len(segment.rstrip())
+        while estimate_tokens(text[start:end]) > MAX_CHUNK_TOKENS:
+            low, high = start + 1, end
             while low < high:
                 mid = (low + high + 1) // 2
-                if estimate_tokens(current[:mid]) <= maximum:
+                if estimate_tokens(text[start:mid]) <= MAX_CHUNK_TOKENS:
                     low = mid
                 else:
                     high = mid - 1
-            result.append(current[:low].strip())
-            current = current[low:].strip()
-    if current:
-        result.append(current)
-    return [piece for piece in result if piece]
+            # Prefer a line or sentence boundary in the latter half.
+            cuts = list(re.finditer(r"\n|[。！？]", text[start + (low - start) // 2:low]))
+            split = start + (low - start) // 2 + cuts[-1].end() if cuts else low
+            units.append((start, split))
+            start = split
+        if text[start:end].strip():
+            units.append((start, end))
 
-
-def _pack_units(units: Iterable[str]) -> list[str]:
-    expanded = [piece for unit in units for piece in _hard_split(unit, MAX_CHUNK_TOKENS)]
-    chunks: list[str] = []
-    current = ""
-    for unit in expanded:
-        candidate = f"{current}\n\n{unit}".strip()
-        if current and estimate_tokens(candidate) > TARGET_CHUNK_TOKENS:
-            chunks.append(current)
-            current = unit
+    chunks: list[tuple[int, int]] = []
+    for start, end in units:
+        if chunks and estimate_tokens(text[chunks[-1][0]:end]) <= TARGET_CHUNK_TOKENS:
+            chunks[-1] = (chunks[-1][0], end)
         else:
-            current = candidate
-    if current:
-        chunks.append(current)
-    # Avoid a tiny final fragment without crossing the hard maximum.
-    if len(chunks) >= 2 and estimate_tokens(chunks[-1]) < MIN_CHUNK_TOKENS:
-        merged = f"{chunks[-2]}\n\n{chunks[-1]}"
-        if estimate_tokens(merged) <= MAX_CHUNK_TOKENS:
-            chunks[-2:] = [merged]
+            chunks.append((start, end))
+    if len(chunks) >= 2 and estimate_tokens(text[slice(*chunks[-1])]) < MIN_CHUNK_TOKENS:
+        start, end = chunks[-2][0], chunks[-1][1]
+        if estimate_tokens(text[start:end]) <= MAX_CHUNK_TOKENS:
+            chunks[-2:] = [(start, end)]
     return chunks
 
 
@@ -338,10 +310,10 @@ def chunks_for_document(text: str, metadata: Mapping[str, object]) -> tuple[Evid
     if not document_key:
         document_key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
     source_type = str(metadata.get("source_type") or metadata.get("source") or "").casefold()
-    body = _strip_transport_header(text, source_type)
-    if not body:
+    body = _strip_transport_header(text.replace("\r\n", "\n"), source_type)
+    if not body.strip():
         return ()
-    packed = _pack_units(_semantic_units(body))
+    packed = _source_spans(body)
     product_ids = product_ids_for(metadata, body)
     authority = str(metadata.get("authority") or "unknown").strip().casefold()
     status = str(metadata.get("status") or "unknown").strip().casefold()
@@ -351,30 +323,25 @@ def chunks_for_document(text: str, metadata: Mapping[str, object]) -> tuple[Evid
     access_scope = raw_access_scope if raw_access_scope in {"guild", "channel"} else "unknown"
     if access_scope == "channel" and channel_id is None:
         access_scope = "unknown"
-    source_start_line = int(metadata.get("start_line") or 1)
-    source_end_line = (
-        int(metadata["end_line"])
-        if metadata.get("end_line") not in (None, "")
-        else None
-    )
-    search_cursor = 0
+    source_start_line = int(metadata.get("start_line") or 0)
+    line_breaks = [match.start() for match in re.finditer("\n", body)]
     seen_hashes: dict[str, int] = {}
     chunks: list[EvidenceChunk] = []
-    for ordinal, chunk_text in enumerate(packed):
+    for ordinal, (start, end) in enumerate(packed):
+        excerpt = body[start:end]
+        start += len(excerpt) - len(excerpt.lstrip())
+        end -= len(excerpt) - len(excerpt.rstrip())
+        chunk_text = body[start:end]
         content_hash = hashlib.sha256(chunk_text.encode("utf-8")).hexdigest()
         occurrence = seen_hashes.get(content_hash, 0)
         seen_hashes[content_hash] = occurrence + 1
         identity = f"{EVIDENCE_SCHEMA}\0{document_key}\0{content_hash}\0{occurrence}"
         chunk_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
         festival_value = metadata.get("festival")
-        chunk_offset = body.find(chunk_text, search_cursor)
-        if chunk_offset >= 0:
-            chunk_start_line = source_start_line + body[:chunk_offset].count("\n")
-            chunk_end_line = chunk_start_line + chunk_text.count("\n")
-            search_cursor = chunk_offset + len(chunk_text)
-        else:
-            chunk_start_line = source_start_line
-            chunk_end_line = source_end_line
+        chunk_start_line = chunk_end_line = None
+        if source_start_line > 0 and source_type != "source_code_history":
+            chunk_start_line = source_start_line + bisect_right(line_breaks, start)
+            chunk_end_line = source_start_line + bisect_right(line_breaks, end - 1)
         chunks.append(
             EvidenceChunk(
                 chunk_id=chunk_id,
@@ -394,8 +361,8 @@ def chunks_for_document(text: str, metadata: Mapping[str, object]) -> tuple[Evid
                 status=status,
                 deployment_status=deployment_status_for(metadata),
                 festival=int(festival_value) if festival_value is not None else None,
-                valid_from=str(metadata.get("valid_from") or metadata.get("start_at") or ""),
-                valid_to=str(metadata.get("valid_to") or metadata.get("end_at") or ""),
+                valid_from=str(metadata.get("valid_from") or ""),
+                valid_to=str(metadata.get("valid_to") or ""),
                 access_scope=access_scope,
                 guild_id=int(metadata.get("guild_id") or 0),
                 channel_id=channel_id,

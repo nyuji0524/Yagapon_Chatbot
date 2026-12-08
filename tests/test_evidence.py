@@ -50,6 +50,31 @@ def test_source_code_is_normalized_into_stable_product_chunks():
     }
 
 
+def test_adjacent_declarations_cite_their_original_lines():
+    chunks = chunks_for_document(
+        "SOURCE CODE DATA — header\n\n\ndef one():\n    return 1\n"
+        "def two():\n    return 2\ndef three():\n    return '" + "長" * 600 + "'",
+        {
+            "source_type": "source_code",
+            "start_line": 10,
+            "end_line": 16,
+            "source_url": "https://github.com/example/repo/blob/abc/example.py#L10-L16",
+        },
+    )
+    assert len(chunks) == 2
+    assert chunks[0].source_url.endswith("#L11-L14")
+    assert chunks[1].source_url.endswith("#L15-L16")
+
+
+def test_occurrence_time_does_not_define_evidence_validity():
+    chunk = chunks_for_document("会議の記録", {
+        "source_type": "meeting_transcript",
+        "start_at": "2026-10-01T12:00:00+09:00",
+        "end_at": "2026-10-01T13:00:00+09:00",
+    })[0]
+    assert (chunk.valid_from, chunk.valid_to) == ("", "")
+
+
 def test_raw_discord_is_kept_as_answerable_raw_record():
     chunks = chunks_for_document(
         "[中山]: 新歓Webはこの構成で進めたい\n[委員]: 了解しました",

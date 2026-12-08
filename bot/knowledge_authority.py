@@ -50,17 +50,16 @@ _PRODUCT_REPOSITORY_ALIASES = (
 
 
 def capability_repository(question: str) -> str | None:
-    """Resolve a named product to its current implementation repository.
+    """Resolve the first match for callers expecting a single repository."""
+    return next(iter(capability_repositories(question)), None)
 
-    This is a retrieval boundary, not an answer lookup.  Product names are
-    written differently in Japanese conversation and GitHub metadata; without
-    this normalization, a capability question can be answered from another
-    product that merely mentions the requested app.
-    """
-    for pattern, repository in _PRODUCT_REPOSITORY_ALIASES:
-        if re.search(pattern, question, re.IGNORECASE):
-            return repository
-    return None
+
+def capability_repositories(question: str) -> tuple[str, ...]:
+    """Resolve all products explicitly named in a capability question."""
+    return tuple(
+        repository for pattern, repository in _PRODUCT_REPOSITORY_ALIASES
+        if re.search(pattern, question, re.IGNORECASE)
+    )
 
 _HISTORICAL_FESTIVAL_CONTEXT = r"(?:第\s*)?\d{1,3}(?:th|回).{0,60}(?:では|当時)"
 

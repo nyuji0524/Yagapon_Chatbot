@@ -1,5 +1,8 @@
+from types import SimpleNamespace
+
 import yaml
 
+from knowledge_sync.__main__ import sync_once
 from knowledge_sync.draft import (
     StructuredDraft,
     redact_credentials,
@@ -72,3 +75,38 @@ def test_drive_reader_can_use_explicit_oauth_scopes(monkeypatch):
         "scopes": ["drive.file", "documents"],
         "configured": "credentials.json",
     }
+
+
+def test_first_sync_imports_existing_documents_and_captures_cursor_before_listing(
+    tmp_path, monkeypatch,
+):
+    events = []
+
+    class Reader:
+        def get_start_page_token(self):
+            events.append("cursor")
+            return "start"
+
+        def list_all(self):
+            events.append("list")
+            return [document()]
+
+        def read_text(self, _document):
+            return "原文"
+
+    state_path = tmp_path / "state.json"
+    output_dir = tmp_path / "drafts"
+    monkeypatch.setenv("GOOGLE_DRIVE_ID", "test")
+    monkeypatch.setenv("YAGAPON_DRIVE_SYNC_STATE", str(state_path))
+    monkeypatch.setenv("YAGAPON_KNOWLEDGE_OUTPUT", str(output_dir))
+    monkeypatch.setattr("knowledge_sync.__main__.wait_for_recording_idle", lambda: None)
+    monkeypatch.setattr("knowledge_sync.__main__.DriveReader", lambda **_: Reader())
+    monkeypatch.setattr("knowledge_sync.__main__.structure_source", lambda *_: structured())
+
+    args = SimpleNamespace(full=False, check=False, dry_run=True)
+    assert sync_once(args)["would_generate"] == 1
+    assert not state_path.exists()
+    args.dry_run = False
+    assert sync_once(args)["generated"] == 1
+    assert events == ["cursor", "list", "cursor", "list"]
+    assert yaml.safe_load(state_path.read_text())["page_token"] == "start"
