@@ -206,8 +206,13 @@ def main():
     parser.add_argument("--guild-id", type=int, required=True)
     parser.add_argument("--cases", type=Path, required=True)
     parser.add_argument("--baseline-only", action="store_true")
+    parser.add_argument("--fresh-baseline", action="store_true")
+    parser.add_argument("--report-name", default="comparison.jsonl")
     args = parser.parse_args()
-    asyncio.run(compare(args.work_dir, args.guild_id, args.cases, baseline_only=args.baseline_only))
+    asyncio.run(compare(
+        args.work_dir, args.guild_id, args.cases, baseline_only=args.baseline_only,
+        fresh_baseline=args.fresh_baseline, report_name=args.report_name,
+    ))
 
 
 if __name__ == "__main__":
