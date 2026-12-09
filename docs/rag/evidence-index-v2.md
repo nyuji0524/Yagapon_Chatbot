@@ -38,10 +38,17 @@ stored with multiple identities.
 and the occurrence count of identical content. It stays stable when an
 unchanged chunk moves within a document.
 
+GitHub source document keys use the repository, path, and transport part
+ordinal. Ending line and commit changes therefore preserve the IDs of
+unchanged chunks within a part. Moving a chunk across transport parts can
+change its ID. Rebuild the shadow index before cutover to apply the new keys
+consistently to sources that were already indexed.
+
 ## Products and evidence classes
 
 `product_ids[]` is assigned during ingestion from explicit metadata, a central
-repository-to-product mapping, and source-level tags. Discord, minutes, and
+repository-to-product mapping, and the chunk text with its nearest Markdown
+heading. Explicit tags are inherited by every chunk. Discord, minutes, and
 Knowledge may belong to several products. Retrieval must not reduce a
 comparison question to the first matching repository.
 

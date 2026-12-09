@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 import source_index.__main__ as source_index_module
+from bot.evidence import chunks_for_document
 from bot.rag_store import RagStore
 from source_index.__main__ import (
     SOURCE_POLICY_VERSION,
@@ -917,6 +918,47 @@ def test_chunks_use_one_festival_for_the_whole_source_file(monkeypatch):
 
     assert len(chunks) > 1
     assert {chunk.festival for chunk in chunks} == {27}
+
+
+def test_appending_to_source_keeps_ids_for_unchanged_evidence_chunks():
+    source = "\n".join(f"def method_{n}():\n    return '{'字' * 580}'" for n in range(5))
+
+    def evidence(commit, content):
+        parent, = chunks_for(
+            "example/repo", commit, "src/file.py", content,
+            authority="repository_context", status="current",
+        )
+        metadata = _metadata_map(metadata_for(parent, 7, parent.content_sha256))
+        return {
+            chunk.text: chunk for chunk in chunks_for_document(parent.text, metadata)
+        }
+
+    before = evidence("a" * 40, source)
+    after = evidence("b" * 40, source + "\n# one new line")
+    unchanged = before.keys() & after.keys()
+
+    assert len(unchanged) >= 4
+    for body in unchanged:
+        assert before[body].chunk_id == after[body].chunk_id
+        assert before[body].start_line == after[body].start_line
+        assert before[body].end_line == after[body].end_line
+        assert "/blob/" + "b" * 40 in after[body].source_url
+
+
+def test_identical_source_parts_have_distinct_evidence_ids(monkeypatch):
+    monkeypatch.setattr(source_index_module, "CHUNK_CHARS", 6)
+    parts = chunks_for(
+        "example/repo", "a" * 40, "src/file.py", "repeat\nrepeat",
+        authority="repository_context", status="current",
+    )
+    assert len(parts) == 2
+    ids = {
+        chunks_for_document(
+            part.text, _metadata_map(metadata_for(part, 7, part.content_sha256)),
+        )[0].chunk_id
+        for part in parts
+    }
+    assert len(ids) == 2
 
 
 def test_missing_manifest_uses_builtin_approved_repositories(tmp_path):

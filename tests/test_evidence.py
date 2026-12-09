@@ -127,6 +127,27 @@ def test_meeting_can_be_tagged_with_multiple_products():
     assert chunk.product_ids == ("yaga_support", "yagamy")
 
 
+def test_meeting_product_tags_follow_the_chunk_and_its_nearest_heading():
+    chunks = chunks_for_document(
+        "## やがサポ\n\n" + "受付の議題。" * 100
+        + "\n\n" + "フォームの議題。" * 90
+        + "\n\n## 公式アプリ\n\n" + "マップの議題。" * 80,
+        {
+            "source_type": "meeting_minutes",
+            "document_key": "separate-topics",
+            "title": "やがサポと公式アプリの定例",
+            "product_ids": ["committee_operations"],
+        },
+    )
+    assert len(chunks) >= 3
+    assert all(
+        chunk.product_ids == ("committee_operations", "yaga_support")
+        for chunk in chunks[:-1]
+    )
+    assert "やがサポ" not in chunks[1].text
+    assert chunks[-1].product_ids == ("committee_operations", "yagamy")
+
+
 def test_original_authority_status_period_and_lineage_survive_normalization():
     chunk = chunks_for_document(
         "# 過去仕様\n\nこれは過去の承認済み資料です。",
