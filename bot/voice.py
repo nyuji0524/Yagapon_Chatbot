@@ -2973,7 +2973,7 @@ class VoiceSession:
                         names.append(f"ほか{len(user_ids) - len(names)}トラック")
                     track_label_override = f"Discord混合: {' / '.join(names)}"
                     speaker = track_label_override
-                texts = await self._transcribe_final_audio(
+                texts = await self._transcribe_final_chunk(
                     audio_bytes,
                     speaker,
                     prefer_dedicated=self._prefer_dedicated_final_transcription(),
@@ -3025,7 +3025,7 @@ class VoiceSession:
                 progressed = False
                 for user_id, (audio_bytes, next_offset) in chunks.items():
                     speaker = self._speaker_label(user_id)
-                    texts = await self._transcribe_final_audio(
+                    texts = await self._transcribe_final_chunk(
                         audio_bytes,
                         speaker,
                         prefer_dedicated=self._prefer_dedicated_final_transcription(),
@@ -3075,6 +3075,18 @@ class VoiceSession:
             transcript_complete=True,
         )
         return True
+
+    async def _transcribe_final_chunk(
+        self, audio: bytes, speaker: str, *, prefer_dedicated: bool,
+    ) -> list[str] | None:
+        from bot.recording_replay import ReadOnlyReplaySink
+
+        if isinstance(self.recording_sink, ReadOnlyReplaySink):
+            return await self.recording_sink.transcribe_chunk(
+                audio, speaker, prefer_dedicated=prefer_dedicated,
+                transcribe=self._transcribe_final_audio,
+            )
+        return await self._transcribe_final_audio(audio, speaker, prefer_dedicated=prefer_dedicated)
 
     async def _transcribe_final_audio(
         self,
