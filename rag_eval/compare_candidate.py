@@ -32,12 +32,16 @@ def candidate_exact(
     target_date: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    repository: str | None = None,
     limit: int = 12,
     **_ignored,
 ) -> list[LexicalHit]:
     """Guild-only FTS for the fixed evaluation principal."""
     filters = ["c.guild_id IN (?, 0)", "c.access_scope = 'guild'", "c.schema = 'evidence-v2'"]
     params: list[object] = [guild_id]
+    if repository:
+        filters.append("lower(c.repository) = ?")
+        params.append(repository.casefold())
     if festival is not None:
         filters.append(
             "(c.festival = ? OR (c.festival IS NULL AND "
@@ -115,16 +119,25 @@ async def _run_case(manager, store: str, guild_id: int, config: ConfigManager, c
         judgment = judged.model_dump()
     score = evaluate_answer(case, response, judgment)
     sources = "\n".join(answer.citations).casefold()
+    support_reference = "/yaga_support/" in sources
+    yagamy_reference = "/yagamy/" in sources
+    commit_reference = "/commit/" in sources
+    if case.id == "cross-product-capability" and not (support_reference and yagamy_reference):
+        score["failures"].append("missing_product_reference")
+    if case.id == "cross-team-request-to-code-history" and not commit_reference:
+        score["failures"].append("missing_commit_reference")
     return {
-        "passed": score["passed"], "scores": score["scores"], "no_answer": answer.no_answer,
+        "passed": score["passed"] and not score["failures"], "scores": score["scores"], "no_answer": answer.no_answer,
         "failures": score["failures"],
         "citations": len(answer.citations), "lexical_hits": len(answer.lexical_keys),
-        "support_reference": "/yaga_support/" in sources, "yagamy_reference": "/yagamy/" in sources,
+        "support_reference": support_reference, "yagamy_reference": yagamy_reference,
+        "commit_reference": commit_reference, "discord_reference": "discord.com/channels/" in sources,
         "latency_ms": response["latency_ms"],
     }
 
 
-async def compare(work_dir: Path, guild_id: int, cases_path: Path, *, baseline_only: bool = False):
+async def compare(work_dir: Path, guild_id: int, cases_path: Path, *, baseline_only: bool = False,
+                  fresh_baseline: bool = False, report_name: str = "comparison.jsonl"):
     candidate_dir = work_dir / "candidate"
     config = ConfigManager()
     baseline_store = config.get_corpus(guild_id)
@@ -145,11 +158,14 @@ async def compare(work_dir: Path, guild_id: int, cases_path: Path, *, baseline_o
         candidate = copy(baseline)
         candidate._query_counts = {}
         candidate.rag_store = copy(baseline.rag_store)
-        candidate.rag_store.search_exact = lambda *a, **kw: candidate_exact(
-            candidate_dir / "rag.sqlite3", *a, **kw,
-        )
+        def search_candidate(*args, **kwargs):
+            if kwargs.get("source_types") == ("source_code_history",):
+                return baseline.rag_store.search_exact(*args, **kwargs)
+            return candidate_exact(candidate_dir / "rag.sqlite3", *args, **kwargs)
+
+        candidate.rag_store.search_exact = search_candidate
         routes.append(("candidate", candidate, candidate_store))
-        if baseline_path.exists():
+        if baseline_path.exists() and not fresh_baseline:
             cached_baseline = {
                 result["case"]: result["current"]
                 for line in baseline_path.read_text(encoding="utf-8").splitlines()
@@ -167,7 +183,7 @@ async def compare(work_dir: Path, guild_id: int, cases_path: Path, *, baseline_o
         min_sources=2,
         semantic_judge=False,
     ))
-    report_path = baseline_path if baseline_only else work_dir / "comparison.jsonl"
+    report_path = baseline_path if baseline_only else work_dir / report_name
     for case in cases:
         result = {"case": case.id}
         for label, manager, store in routes:
