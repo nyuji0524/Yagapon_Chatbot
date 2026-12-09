@@ -107,9 +107,13 @@ def test_source_path_allowlist_respects_file_and_directory_boundaries():
     assert not safe_source_path("main.py.backup", ("main.py",), 100)
 
 
-def test_source_upload_provenance_does_not_mark_reused_remote_as_created():
+def test_source_upload_provenance_does_not_mark_reused_remote_as_created(tmp_path):
     previous = {"remote_name": "documents/from-state"}
-    snapshot = {"remote_name": "documents/from-mirror"}
+    store = RagStore(tmp_path / "rag.sqlite3")
+    store.upsert_document("documents/from-mirror", "existing source", [
+        {"key": "document_key", "string_value": "existing"},
+    ])
+    snapshot = store.get_document_snapshot("existing")
 
     assert not source_index_module._uploaded_remote_was_created(
         "documents/from-state",
@@ -2385,9 +2389,11 @@ async def test_history_rate_failure_preserves_existing_generation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reuse_existing", [False, True])
 async def test_failed_source_generation_restores_previous_sqlite_mirror(
     tmp_path,
     monkeypatch,
+    reuse_existing,
 ):
     repository = Repository(
         name="example/repo",
@@ -2416,7 +2422,8 @@ async def test_failed_source_generation_restores_previous_sqlite_mirror(
         digest = hashlib.sha256(chunk.text.encode()).hexdigest()
         upload_metadata = metadata_for(chunk, 1, digest)
         rag_store.upsert_document(remote_name, chunk.text, upload_metadata)
-        documents[chunk.key] = _source_state_entry(chunk, remote_name)
+        if not (reuse_existing and index == 1):
+            documents[chunk.key] = _source_state_entry(chunk, remote_name)
         remote_documents[remote_name] = _metadata_map(upload_metadata)
 
     state = {
@@ -2443,6 +2450,8 @@ async def test_failed_source_generation_restores_previous_sqlite_mirror(
             self.uploads += 1
             if self.uploads == 2:
                 return None
+            if reuse_existing:
+                return "documents/old-1"
             remote_name = "documents/new-one"
             rag_store.upsert_document(remote_name, text, metadata)
             remote_documents[remote_name] = _metadata_map(metadata)
@@ -2505,6 +2514,7 @@ async def test_failed_source_generation_restores_previous_sqlite_mirror(
         )[0]
         restored = rag_store.get_document(chunk.key)
         assert restored["remote_name"] == f"documents/old-{index}"
+        assert restored["remote_name"] in remote_documents
         assert content in restored["body"]
     assert "documents/new-one" not in remote_documents
 
