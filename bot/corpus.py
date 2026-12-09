@@ -66,6 +66,7 @@ from bot.knowledge_authority import (
     classify_question_facets,
     direct_authorities,
     is_history_narrative_source,
+    wants_code_history,
 )
 from bot.knowledge_pipeline import (
     KnowledgePipelineBusy,
@@ -3583,9 +3584,7 @@ class CorpusManager:
                 no_answer=True,
             )
         if one_pass_rag_enabled():
-            return await self._query_one_pass(
-                question,
-                corpus_store_name,
+            options = dict(
                 guild_id=guild_id,
                 actor_id=actor_id,
                 channel_id=channel_id,
@@ -3595,6 +3594,18 @@ class CorpusManager:
                 allowed_channel_ids=allowed_channel_ids,
                 allow_unrestricted_conversations=allow_unrestricted_conversations,
             )
+            repositories = capability_repositories(question)
+            facets = classify_question_facets(question)
+            if (
+                len(repositories) > 1
+                and QuestionKind.CAPABILITY in facets
+                and self._one_pass_question_kind(question)
+                not in {QuestionKind.AUTHORIZATION, QuestionKind.DATA_CONTRACT, QuestionKind.HISTORY}
+            ):
+                return await self._compare_product_capabilities(
+                    question, corpus_store_name, repositories, **options,
+                )
+            return await self._query_one_pass(question, corpus_store_name, **options)
 
         # The former faceted/recovery pipeline remains behind an explicit
         # rollback switch for one release. Production defaults to the active
@@ -3762,7 +3773,7 @@ class CorpusManager:
         for strict_kind in (QuestionKind.AUTHORIZATION, QuestionKind.DATA_CONTRACT):
             if strict_kind in facets:
                 return strict_kind
-        if QuestionKind.HISTORY in facets:
+        if QuestionKind.HISTORY in facets or wants_code_history(question):
             return QuestionKind.HISTORY
         if QuestionKind.RUNTIME in facets:
             return QuestionKind.RUNTIME
@@ -3778,6 +3789,64 @@ class CorpusManager:
                 re.IGNORECASE,
             )
         ) and not bool(re.search(r"\d{1,3}(?:th|回)|去年|昨年|当時", question))
+
+    @staticmethod
+    def _is_code_history(*, source_type: str, authority: str) -> bool:
+        return source_type == "source_code_history" or authority == "repository_history"
+
+    async def _compare_product_capabilities(
+        self, question: str, store: str, repositories: tuple[str, ...], **options,
+    ) -> RagAnswer:
+        started = time.monotonic()
+        names = {
+            "Yaga_Support": "やがサポート",
+            "Yagamy": "Yagamy（公式アプリ）",
+            "Yagamifes_Web_2025": "矢上祭公式Webサイト",
+            "Yagapon_Chatbot": "おしゃべりやがぽん",
+        }
+        results = await asyncio.gather(*(
+            self._query_one_pass(question, store, comparison_repository=repository, **options)
+            for repository in repositories
+        ))
+        sections = []
+        citations = []
+        for repository, result in zip(repositories, results, strict=True):
+            name = names[repository.rsplit("/", 1)[-1]]
+            if result.no_answer:
+                body = "この製品の機能を確認できる資料が見つからなかったぽん。"
+            else:
+                body = result.text
+                citations.extend(result.citations)
+            sections.append(f"### {name}\n{body}")
+        text = "\n\n".join(sections)
+        citations = list(dict.fromkeys(citations))
+        lexical_keys = tuple(dict.fromkeys(key for result in results for key in result.lexical_keys))
+        query_id = None
+        if options["guild_id"]:
+            try:
+                query_id = self.rag_store.record_query(
+                    guild_id=options["guild_id"],
+                    actor_id=options["actor_id"],
+                    channel_id=options["channel_id"],
+                    question=question,
+                    answer=text,
+                    festival=results[0].festival,
+                    metadata_filter=None,
+                    citations=citations,
+                    lexical_keys=list(lexical_keys),
+                    latency_ms=round((time.monotonic() - started) * 1000),
+                    no_answer=not citations,
+                )
+            except Exception:
+                log.exception("Failed to persist optional product comparison telemetry")
+        return RagAnswer(
+            text=text,
+            query_id=query_id,
+            citations=tuple(citations),
+            festival=results[0].festival,
+            no_answer=not citations,
+            lexical_keys=lexical_keys,
+        )
 
     @staticmethod
     def _selected_one_pass_sources(
@@ -3830,6 +3899,7 @@ class CorpusManager:
         glossary: dict | None = None,
         allowed_channel_ids: tuple[int, ...] | list[int] | set[int] | None = None,
         allow_unrestricted_conversations: bool = False,
+        comparison_repository: str | None = None,
     ) -> RagAnswer:
         """Search every admitted source once and synthesize one natural answer.
 
@@ -3847,12 +3917,15 @@ class CorpusManager:
         )
         date_from = target_window.starts_on.isoformat() if target_window else None
         date_to = target_window.ends_on.isoformat() if target_window else None
-        question_kind = self._one_pass_question_kind(question)
-        target_repositories = (
+        question_kind = (
+            QuestionKind.CAPABILITY if comparison_repository else self._one_pass_question_kind(question)
+        )
+        target_repositories = (comparison_repository,) if comparison_repository else (
             capability_repositories(question)
             if question_kind is QuestionKind.CAPABILITY
             else ()
         )
+        code_history = not comparison_repository and wants_code_history(question)
         comprehensive = requires_comprehensive_answer(question)
         lexical_limit = (
             RAG_COMPREHENSIVE_LEXICAL_CANDIDATES
@@ -3882,6 +3955,9 @@ class CorpusManager:
             allowed_channel_ids=allowed_channel_ids,
             allow_unrestricted_conversations=allow_unrestricted_conversations,
         )
+        if not code_history:
+            no_history = 'source_type != "source_code_history" AND authority != "repository_history"'
+            metadata_filter = f"({metadata_filter}) AND {no_history}" if metadata_filter else no_history
         if target_repositories:
             repository_filter = " OR ".join(
                 f'repository = "{repository}"' for repository in target_repositories
@@ -3895,18 +3971,23 @@ class CorpusManager:
             )
 
         terms = self.rag_store.query_terms(question, glossary)
+        search_scope = dict(
+            festival=festival,
+            target_date=target_date.isoformat() if target_date else None,
+            date_from=date_from,
+            date_to=date_to,
+            allowed_channel_ids=allowed_channel_ids,
+            allow_unrestricted_conversations=allow_unrestricted_conversations,
+            question_kind=question_kind,
+        )
         lexical_hits = (
             await asyncio.to_thread(
                 self.rag_store.search_exact,
                 guild_id,
                 terms,
-                festival=festival,
-                target_date=target_date.isoformat() if target_date else None,
-                date_from=date_from,
-                date_to=date_to,
-                allowed_channel_ids=allowed_channel_ids,
-                allow_unrestricted_conversations=allow_unrestricted_conversations,
-                question_kind=question_kind,
+                **search_scope,
+                repository=comparison_repository,
+                exclude_code_history=True,
                 limit=lexical_limit,
             )
             if guild_id
@@ -3919,12 +4000,8 @@ class CorpusManager:
                 self.rag_store.search_exact,
                 guild_id,
                 [],
-                festival=festival,
-                date_from=date_from,
-                date_to=date_to,
-                allowed_channel_ids=allowed_channel_ids,
-                allow_unrestricted_conversations=allow_unrestricted_conversations,
-                question_kind=question_kind,
+                **search_scope,
+                exclude_code_history=True,
                 limit=lexical_limit,
             )
             lexical_hits = list(
@@ -3934,6 +4011,11 @@ class CorpusManager:
                 }.values()
             )
         lexical_hits = _filter_retrieval_plumbing_hits(question, lexical_hits)
+        if comparison_repository:
+            prefix = comparison_repository.casefold() + ":"
+            lexical_hits = [
+                hit for hit in lexical_hits if hit.channel_name.casefold().startswith(prefix)
+            ]
         if target_repositories:
             repository_prefixes = tuple(
                 repository.casefold() + ":" for repository in target_repositories
@@ -3956,11 +4038,21 @@ class CorpusManager:
             limit=context_limit,
             question=question,
         )
+        if guild_id and code_history and terms:
+            history_hits = await asyncio.to_thread(
+                self.rag_store.search_exact,
+                guild_id,
+                terms,
+                **search_scope,
+                source_types=("source_code_history",),
+                limit=lexical_limit,
+            )
+            lexical_hits.extend(_filter_retrieval_plumbing_hits(question, history_hits)[:4])
 
         definition_question = self._is_general_definition_question(question)
         firebase_evidence = (
             []
-            if definition_question
+            if definition_question or comparison_repository
             else await self.firebase_knowledge.evidence_for(
                 question,
                 question_kind,
@@ -3968,7 +4060,7 @@ class CorpusManager:
             )
         )
         overview_subject = entity_overview_subject(question)
-        if overview_subject and festival is None and not definition_question:
+        if overview_subject and festival is None and not definition_question and not comparison_repository:
             previous_festival = max(1, current_festival() - 1)
             previous_evidence = await self.firebase_knowledge.evidence_for(
                 question,
@@ -3989,7 +4081,7 @@ class CorpusManager:
         ]
 
         evidence_context = ""
-        if members_info:
+        if members_info and not comparison_repository:
             evidence_context += self._untrusted_evidence("member-info", members_info)
         if glossary_text:
             evidence_context += self._untrusted_evidence("glossary", glossary_text)
@@ -4005,10 +4097,23 @@ class CorpusManager:
             )
 
         system = SYSTEM_INSTRUCTION + "\n\n" + authority_instruction(question_kind)
-        if len(target_repositories) > 1:
+        if comparison_repository:
             system += (
-                "\n製品ごとに、その製品に対応する根拠を引用するぽん。"
-                "片方の実装を別の製品に当てはめず、資料が揃わない製品は確認できた範囲を明示するぽん。"
+                f"\nこの回答では {comparison_repository} の機能と利用者だけを説明するぽん。"
+                "質問に挙がった他の製品は別の回答で扱うぽん。実装で確認できる機能を具体的に説明し、"
+                "使った根拠のキーを返すぽん。デプロイの根拠なしに稼働中と断言しないぽん。"
+            )
+        if code_history:
+            system += (
+                "\n経緯は当時の会話・資料、コードの変更は該当コミットで裏付けるぽん。"
+                "会話・資料とコード変更の両方が関係する場合は、両方の根拠のキーを返すぽん。"
+                "各根拠で確認できることと、時系列の一致から考えられる関係を区別するぽん。"
+            )
+        if comparison_repository or code_history:
+            system += (
+                "\n最終行を [[YAGAPON_ANSWER_STATUS:complete]]、"
+                "[[YAGAPON_ANSWER_STATUS:partial]]、[[YAGAPON_ANSWER_STATUS:no_evidence]] のいずれかにするぽん。"
+                "提示資料のキーを使った場合は、その直前に [[YAGAPON_EVIDENCE_KEYS:キー1,キー2]] を置くぽん。"
             )
         if festival is not None:
             system += f"\n対象は{festival}th。別年度を混ぜないぽん。"
@@ -4061,7 +4166,6 @@ class CorpusManager:
             no_answer = (
                 not answer
                 or parsed.status is AnswerStatus.NO_EVIDENCE
-                or _legacy_missing_knowledge(answer)
             )
 
             audit = self._response_grounding_audit(
@@ -4075,6 +4179,8 @@ class CorpusManager:
                 question_kind=question_kind,
                 allowed_channel_ids=allowed_channel_ids,
                 allow_unrestricted_conversations=allow_unrestricted_conversations,
+                allow_code_history=code_history,
+                required_repository=comparison_repository,
                 allow_illustrative_sources=_question_is_about_illustrative_material(
                     question
                 ),
@@ -4120,6 +4226,9 @@ class CorpusManager:
                     firebase_evidence,
                     limit=2 if definition_question else 4,
                 )
+                if comparison_repository:
+                    repo_url = f"](https://github.com/{comparison_repository}/".casefold()
+                    sources = [source for source in sources if repo_url in source.casefold()]
                 sources = [source for source in sources if rendered_citation_is_safe(source)]
                 if not sources:
                     answer = "質問に直接答えられる参照元を確認できなかったぽん。"
@@ -4172,7 +4281,7 @@ class CorpusManager:
             answer += "\n\n**参照**\n" + "\n".join(f"- {source}" for source in sources)
         query_id = None
         lexical_keys = tuple(hit.document_key for hit in lexical_hits)
-        if guild_id:
+        if guild_id and not comparison_repository:
             try:
                 query_id = self.rag_store.record_query(
                     guild_id=guild_id,
@@ -7266,6 +7375,8 @@ class CorpusManager:
         allowed_channel_ids: tuple[int, ...] | list[int] | set[int] | None = None,
         allow_unrestricted_conversations: bool = False,
         allow_illustrative_sources: bool = False,
+        allow_code_history: bool = True,
+        required_repository: str | None = None,
     ) -> _GroundingAudit:
         """Validate every chunk the model says it used, plus claim coverage."""
         candidates = getattr(response, "candidates", None) or []
@@ -7332,6 +7443,13 @@ class CorpusManager:
             source_type = str(metadata.get("source_type") or "")
             url = metadata.get("source_url") or getattr(context, "uri", None)
             title = getattr(context, "title", None)
+            if (
+                (not allow_code_history and cls._is_code_history(source_type=source_type, authority=authority))
+                or (required_repository and str(metadata.get("repository") or "").casefold()
+                    != required_repository.casefold())
+            ):
+                rejected_supported_chunks += 1
+                continue
             if (
                 not allow_illustrative_sources
                 and source_type in {"source_code", "source_code_history"}

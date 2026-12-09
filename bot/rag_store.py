@@ -1470,6 +1470,8 @@ class RagStore:
         allowed_channel_ids: tuple[int, ...] | list[int] | set[int] | None = None,
         allow_unrestricted_conversations: bool = False,
         source_types: tuple[str, ...] | list[str] | set[str] | None = None,
+        repository: str | None = None,
+        exclude_code_history: bool = False,
         question_kind: str | None = None,
         limit: int = 4,
     ) -> list[LexicalHit]:
@@ -1542,6 +1544,13 @@ class RagStore:
             placeholders = ",".join("?" for _ in selected_source_types)
             conditions.append(f"source_type IN ({placeholders})")
             params.extend(selected_source_types)
+        if repository is not None:
+            prefix = repository.casefold() + ":"
+            conditions.append("substr(lower(channel_name), 1, ?) = ?")
+            params.extend((len(prefix), prefix))
+        if exclude_code_history:
+            conditions.append("coalesce(source_type, '') <> 'source_code_history'")
+            conditions.append("coalesce(authority, '') <> 'repository_history'")
         normalized_kind: QuestionKind | None = None
         if question_kind is not None:
             try:

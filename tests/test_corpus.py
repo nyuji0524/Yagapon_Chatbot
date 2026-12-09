@@ -8650,6 +8650,7 @@ async def test_one_pass_capability_search_is_scoped_to_named_product_repository(
             status="current",
         ),
         channel_name="YagamiFes-IT/Yaga_Support:lib/main.dart",
+        source_url="https://github.com/YagamiFes-IT/Yaga_Support/blob/main/lib/main.dart",
     )
     unrelated = replace(
         lexical_hit(
@@ -8670,6 +8671,7 @@ async def test_one_pass_capability_search_is_scoped_to_named_product_repository(
             status="current",
         ),
         channel_name="YagamiFes-IT/Yagamy:lib/main.dart",
+        source_url="https://github.com/YagamiFes-IT/Yagamy/blob/main/lib/main.dart",
     )
     corpus_manager.rag_store.query_terms = Mock(return_value=["やがサポート", "Yagamy"])
     corpus_manager.rag_store.search_exact = Mock(return_value=[unrelated, support, yagamy])
@@ -8692,14 +8694,47 @@ async def test_one_pass_capability_search_is_scoped_to_named_product_repository(
         allow_unrestricted_conversations=True,
     )
 
-    request = corpus_manager._client.aio.models.generate_content.await_args.kwargs
-    metadata_filter = request["config"].tools[0].file_search.metadata_filter
-    assert 'repository = "YagamiFes-IT/Yaga_Support"' in metadata_filter
-    assert ('repository = "YagamiFes-IT/Yagamy"' in metadata_filter) is compare
+    calls = corpus_manager._client.aio.models.generate_content.await_args_list
+    assert len(calls) == (2 if compare else 1)
+    filters = [call.kwargs["config"].tools[0].file_search.metadata_filter for call in calls]
+    assert 'repository = "YagamiFes-IT/Yaga_Support"' in filters[0]
+    assert 'repository = "YagamiFes-IT/Yagamy"' not in filters[0]
+    assert all('source_type != "source_code_history"' in clause for clause in filters)
+    if compare:
+        assert 'repository = "YagamiFes-IT/Yagamy"' in filters[1]
+        assert 'repository = "YagamiFes-IT/Yaga_Support"' not in filters[1]
+        assert "yagamy-main" not in calls[0].kwargs["contents"]
+        assert "support-main" not in calls[1].kwargs["contents"]
+        assert any("/Yaga_Support/" in source for source in result.citations)
+        assert any("/Yagamy/" in source for source in result.citations)
     assert "support-main" in result.lexical_keys
     assert ("yagamy-main" in result.lexical_keys) is compare
     assert "web-policy" not in result.lexical_keys
     assert all("Yagamifes_Web_2025" not in source for source in result.citations)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask_history", [False, True])
+async def test_one_pass_only_opens_code_history_on_request(corpus_manager, monkeypatch, ask_history):
+    monkeypatch.setenv("YAGAPON_RAG_ONE_PASS", "true")
+    corpus_manager.rag_store.query_terms = Mock(return_value=["新歓Web"])
+    corpus_manager.rag_store.search_exact = Mock(return_value=[])
+    corpus_manager.firebase_knowledge.evidence_for = AsyncMock(return_value=[])
+    corpus_manager._client.aio.models.generate_content = AsyncMock(
+        return_value=SimpleNamespace(text="", usage_metadata=None, candidates=[])
+    )
+    await corpus_manager.query_with_trace(
+        "新歓Webで変更した経緯を教えて" if ask_history else "新歓Webの実装はどうなっている？",
+        "fileSearchStores/test",
+        guild_id=1,
+    )
+    search_calls = corpus_manager.rag_store.search_exact.call_args_list
+    assert search_calls[0].kwargs["exclude_code_history"]
+    assert [call.kwargs["source_types"] for call in search_calls if "source_types" in call.kwargs] == (
+        [("source_code_history",)] if ask_history else []
+    )
+    request = corpus_manager._client.aio.models.generate_content.await_args.kwargs
+    assert ('authority != "repository_history"' not in request["config"].tools[0].file_search.metadata_filter) is ask_history
 
 
 @pytest.mark.asyncio
