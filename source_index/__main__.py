@@ -3111,9 +3111,10 @@ def _uploaded_remote_was_created(
     old_snapshot: dict | None,
 ) -> bool:
     """Distinguish a new upload from CorpusManager's idempotent reuse path."""
+    snapshot_document = old_snapshot.get("document") if old_snapshot else None
     known_names = {
         str(candidate.get("remote_name") or "")
-        for candidate in (previous, old_snapshot)
+        for candidate in (previous, snapshot_document)
         if candidate
     }
     return remote_name not in known_names
@@ -3512,7 +3513,7 @@ async def sync_once(args) -> dict:
                 dict.fromkeys(
                     result[4]
                     for result in successful_uploads
-                    if result[4] and result[5]
+                    if result[4] and result[5] and result[4] not in remote_names
                 )
             )
             if new_names:
