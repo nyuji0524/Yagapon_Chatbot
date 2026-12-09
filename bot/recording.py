@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +34,8 @@ DEFAULT_CAPTURE_HEALTH_MAX_SILENCE_SECONDS = 5 * 60
 TIMELINE_MANIFEST_NAME = "timeline.jsonl"
 TIMELINE_SCHEMA_VERSION = 1
 DEFAULT_TIMELINE_TURN_GAP_SECONDS = 1.25
+MAX_PENDING_VOICE_PCM_BYTES = 16 * 1024 * 1024
+MAX_PENDING_VOICE_PACKETS = 4096
 RECOVERABLE_STATUSES = {
     "processing",
     "recorded",
@@ -707,12 +710,7 @@ class RecordingLimitExceeded(RuntimeError):
 
 
 class PersistentPCMSink(Sink):
-    """Write decoded PCM directly to disk instead of growing ``BytesIO`` objects.
-
-    Pycord calls ``write`` from its packet-router thread. Reads used by realtime
-    transcription happen from the asyncio thread, so all file operations are
-    protected by a regular thread lock and are invoked through ``to_thread``.
-    """
+    """Persist PCM and its receive timeline, with a bounded handoff for live voice."""
 
     def __init__(
         self,
@@ -727,6 +725,7 @@ class PersistentPCMSink(Sink):
         max_bytes: int | None = None,
         resume: bool = False,
         continue_capture: bool = False,
+        background_writes: bool = False,
     ):
         super().__init__()
         created_at = datetime.now(timezone.utc)
@@ -852,6 +851,11 @@ class PersistentPCMSink(Sink):
             str(existing_metadata.get("status") or "") == "storage_limit_reached"
         )
         self._closed = False
+        self._pending_audio: deque[tuple[int, bytes, int]] = deque()
+        self._pending_audio_bytes = 0
+        self._writer_condition = threading.Condition()
+        self._writer_closing = False
+        self._writer: threading.Thread | None = None
         capture_will_start = not resume or continue_capture
         try:
             if capture_will_start:
@@ -906,6 +910,11 @@ class PersistentPCMSink(Sink):
                 )
             else:
                 self._write_metadata("recording", started_at=created_at.isoformat())
+            if background_writes and capture_will_start:
+                self._writer = threading.Thread(
+                    target=self._drain_live_audio, name=f"yagapon-pcm-{guild_id}", daemon=True,
+                )
+                self._writer.start()
         except BaseException:
             self._release_admission_reservation()
             raise
@@ -1177,13 +1186,50 @@ class PersistentPCMSink(Sink):
             return {}
 
     def write(self, data, user) -> None:
-        global _recording_admission_bytes
         pcm_data = getattr(data, "pcm", data)
         if not isinstance(pcm_data, (bytes, bytearray, memoryview)):
             return
         user_id = self._user_id(user)
         if user_id is None or not pcm_data:
             return
+        received_at_ns = time.time_ns()
+        if self._writer is None:
+            self._write_pcm(pcm_data, user_id, received_at_ns)
+            return
+        # Pycord can call this directly on the voice socket reader. Only the
+        # writer owns the filesystem lock; the queue lock protects memory.
+        with self._writer_condition:
+            if self._writer_closing or self._limit_reached:
+                return
+            if (
+                len(self._pending_audio) >= MAX_PENDING_VOICE_PACKETS
+                or self._pending_audio_bytes + len(pcm_data) > MAX_PENDING_VOICE_PCM_BYTES
+            ):
+                self.latch_capture_integrity("pcm-writer-backlog")
+                return
+            pcm = bytes(pcm_data)
+            self._pending_audio.append((user_id, pcm, received_at_ns))
+            self._pending_audio_bytes += len(pcm)
+            self._writer_condition.notify()
+
+    def _drain_live_audio(self) -> None:
+        while True:
+            with self._writer_condition:
+                self._writer_condition.wait_for(lambda: self._pending_audio or self._writer_closing)
+                if not self._pending_audio:
+                    return
+                user_id, pcm, received_at_ns = self._pending_audio.popleft()
+                self._pending_audio_bytes -= len(pcm)
+            try:
+                self._write_pcm(pcm, user_id, received_at_ns)
+            except Exception as exc:
+                if not self.capture_integrity_failed:
+                    log.exception("PCM writer failed guild=%s", self.guild_id)
+                self._pcm_write_error = self._pcm_write_error or type(exc).__name__
+                self.latch_capture_integrity("pcm-write-failed")
+
+    def _write_pcm(self, pcm_data: bytes | bytearray | memoryview, user_id: int, received_at_ns: int) -> None:
+        global _recording_admission_bytes
         with self._lock:
             if self._closed or self._limit_reached:
                 return
@@ -1265,7 +1311,7 @@ class PersistentPCMSink(Sink):
             self._longest_track_bytes = max(self._longest_track_bytes, end)
             self._total_bytes += len(chunk)
             self._packet_count += 1
-            self._last_audio_at = datetime.now(timezone.utc)
+            self._last_audio_at = datetime.fromtimestamp(received_at_ns / 1_000_000_000, timezone.utc)
             try:
                 if self._timeline_file is None:
                     timeline_entry_is_new = not self._timeline_path.exists()
@@ -1279,7 +1325,7 @@ class PersistentPCMSink(Sink):
                     "user_id": user_id,
                     "start": start,
                     "end": end,
-                    "received_at_ns": time.time_ns(),
+                    "received_at_ns": received_at_ns,
                 }
                 self._timeline_file.write(
                     json.dumps(event, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
@@ -1439,6 +1485,13 @@ class PersistentPCMSink(Sink):
             self._capture_integrity_reason = str(reason)
 
     def cleanup(self) -> None:
+        if self._writer is not None:
+            with self._writer_condition:
+                self._writer_closing = True
+                self._writer_condition.notify_all()
+            # Both the Pycord cleanup thread and asynchronous leave worker can
+            # arrive here. Both wait for admitted frames before closing files.
+            self._writer.join()
         with self._lock:
             if self._closed:
                 return

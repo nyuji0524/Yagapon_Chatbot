@@ -201,6 +201,47 @@ def test_persistent_sink_reads_only_new_bounded_pcm(tmp_path):
     assert metadata["status"] == "recorded"
 
 
+def test_live_sink_queues_during_disk_io_and_finalizes_in_receive_order(tmp_path, monkeypatch):
+    from bot import recording
+
+    monkeypatch.setattr(recording, "MAX_PENDING_VOICE_PACKETS", 2)
+    writing = threading.Event()
+    allow_write = threading.Event()
+    sink = PersistentPCMSink(
+        1, "meeting", "listen", session_dir=tmp_path / "session", background_writes=True,
+    )
+    write_pcm = sink._write_pcm
+
+    def slow_write(*args):
+        writing.set()
+        assert allow_write.wait(5)
+        write_pcm(*args)
+
+    monkeypatch.setattr(sink, "_write_pcm", slow_write)
+    user = SimpleNamespace(id=42)
+    try:
+        sink.write(b"first", user)
+        assert writing.wait(2)
+        # A blocked disk worker does not stop the receive callbacks.
+        sink.write(b"second", user)
+        sink.write(b"third", user)
+        sink.write(b"overflow", user)
+        assert sink.total_bytes == 0
+        assert sink.capture_anomaly_reason == "pcm-writer-backlog"
+    finally:
+        allow_write.set()
+        sink.cleanup()
+
+    assert (sink.session_dir / "user-42.pcm").read_bytes() == b"firstsecondthird"
+    events = [json.loads(line) for line in (sink.session_dir / "timeline.jsonl").read_text().splitlines()]
+    assert [event["sequence"] for event in events] == [0, 1, 2]
+    assert [event["received_at_ns"] for event in events] == sorted(event["received_at_ns"] for event in events)
+    metadata = sink.read_metadata()
+    assert metadata["capture_integrity_reason"] == "pcm-writer-backlog"
+    assert metadata["status"] == "capture_interrupted"
+    assert metadata["durable_total_bytes"] == len(b"firstsecondthird")
+
+
 def test_pcm_and_timeline_are_visible_before_cleanup_without_explicit_flush(tmp_path):
     session_dir = tmp_path / "unbuffered-session"
     sink = PersistentPCMSink(1, "meeting", "listen", session_dir=session_dir)
