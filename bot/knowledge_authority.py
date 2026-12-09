@@ -61,6 +61,19 @@ def capability_repositories(question: str) -> tuple[str, ...]:
         if re.search(pattern, question, re.IGNORECASE)
     )
 
+
+def wants_code_history(question: str) -> bool:
+    """Open GitHub diffs for questions about how code changed over time."""
+    return bool(re.search(
+        r"経緯|変更履歴|コミット履歴|実装履歴|"
+        r"(?:コード|実装|リポジトリ).{0,30}(?:どう変わ|どう対応した|いつ変わ|変遷)|"
+        r"(?:その後|当時|以前|過去).{0,24}(?:コード|実装|修正)|"
+        r"\b(?:commit|changelog|code) history\b",
+        question,
+        re.IGNORECASE,
+    ))
+
+
 _HISTORICAL_FESTIVAL_CONTEXT = r"(?:第\s*)?\d{1,3}(?:th|回).{0,60}(?:では|当時)"
 
 
