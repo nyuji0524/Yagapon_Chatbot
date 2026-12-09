@@ -1,8 +1,11 @@
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
+
+import pytest
 
 from bot.rag_store import RagStore
-from rag_eval.candidate_file_search import _plan_rows, chunk_metadata
+from rag_eval.candidate_file_search import _active_inventory, _plan_rows, chunk_metadata
 from rag_eval.compare_candidate import candidate_exact
 
 
@@ -32,3 +35,18 @@ def test_candidate_search_keeps_identity_and_excludes_channel_scoped_matches(tmp
     assert metadata["chunk_id"] == public["chunk_id"]
     assert metadata["content_hash"] == public["content_hash"]
     assert len(metadata) <= 20
+
+
+def test_file_search_inventory_rejects_duplicate_chunk_id():
+    chunk_id = "a" * 32
+    document = SimpleNamespace(
+        display_name=f"v2-{chunk_id}", state="STATE_ACTIVE",
+        custom_metadata=[
+            SimpleNamespace(key="chunk_id", string_value=chunk_id),
+            SimpleNamespace(key="content_hash", string_value="hash"),
+        ],
+    )
+    documents = SimpleNamespace(list=lambda **_: [document, document])
+    client = SimpleNamespace(file_search_stores=SimpleNamespace(documents=documents))
+    with pytest.raises(RuntimeError, match="duplicate"):
+        _active_inventory(client, "fileSearchStores/test")
