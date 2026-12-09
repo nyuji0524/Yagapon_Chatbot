@@ -92,7 +92,15 @@ jobs:
       - name: Deploy and verify health
         env:
           IMAGE_SHA: ${{ vars.GCP_ARTIFACT_IMAGE }}:${{ github.event.workflow_run.head_sha }}
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$main_sha" != "$TESTED_SHA" ]]; then
+            echo "Skipping superseded CI commit $TESTED_SHA (main is $main_sha)."
+            exit 0
+          fi
           set +e
           quoted_image=$(printf '%q' "$IMAGE_SHA")
           quoted_stage=$(printf '%q' "$DEPLOY_STAGE")

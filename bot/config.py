@@ -182,6 +182,24 @@ class ConfigManager:
         self._guild(guild_id)["members"] = members
         await self._save()
 
+    def get_local_position_decision(self, guild_id: int, application_id: str) -> dict | None:
+        decision = self._guild(guild_id).get("local_position_decisions", {}).get(application_id)
+        return dict(decision) if decision is not None else None
+
+    async def set_local_position_decision(
+        self,
+        guild_id: int,
+        application_id: str,
+        decision: dict,
+        *,
+        member_record: dict | None = None,
+    ) -> None:
+        guild = self._guild(guild_id)
+        guild.setdefault("local_position_decisions", {})[application_id] = dict(decision)
+        if member_record is not None:
+            guild.setdefault("members", {})[str(decision["member_id"])] = member_record
+        await self._save()
+
     # ------ google drive ------
 
     def get_drive_folder(self, guild_id: int) -> Optional[str]:

@@ -62,7 +62,7 @@ from bot.knowledge_authority import (
     authority_instruction,
     authority_score,
     can_answer_directly,
-    capability_repository,
+    capability_repositories,
     classify_question_facets,
     direct_authorities,
     is_history_narrative_source,
@@ -3848,10 +3848,10 @@ class CorpusManager:
         date_from = target_window.starts_on.isoformat() if target_window else None
         date_to = target_window.ends_on.isoformat() if target_window else None
         question_kind = self._one_pass_question_kind(question)
-        target_repository = (
-            capability_repository(question)
+        target_repositories = (
+            capability_repositories(question)
             if question_kind is QuestionKind.CAPABILITY
-            else None
+            else ()
         )
         comprehensive = requires_comprehensive_answer(question)
         lexical_limit = (
@@ -3882,8 +3882,12 @@ class CorpusManager:
             allowed_channel_ids=allowed_channel_ids,
             allow_unrestricted_conversations=allow_unrestricted_conversations,
         )
-        if target_repository:
-            repository_filter = f'repository = "{target_repository}"'
+        if target_repositories:
+            repository_filter = " OR ".join(
+                f'repository = "{repository}"' for repository in target_repositories
+            )
+            if len(target_repositories) > 1:
+                repository_filter = f"({repository_filter})"
             metadata_filter = (
                 f"({metadata_filter}) AND {repository_filter}"
                 if metadata_filter
@@ -3930,13 +3934,15 @@ class CorpusManager:
                 }.values()
             )
         lexical_hits = _filter_retrieval_plumbing_hits(question, lexical_hits)
-        if target_repository:
-            repository_prefix = target_repository.casefold() + ":"
+        if target_repositories:
+            repository_prefixes = tuple(
+                repository.casefold() + ":" for repository in target_repositories
+            )
             lexical_hits = [
                 hit
                 for hit in lexical_hits
                 if hit.source_type not in {"source_code", "source_code_history"}
-                or hit.channel_name.casefold().startswith(repository_prefix)
+                or hit.channel_name.casefold().startswith(repository_prefixes)
             ]
         if not allows_unreviewed_evidence(question_kind):
             lexical_hits = [
@@ -3999,6 +4005,11 @@ class CorpusManager:
             )
 
         system = SYSTEM_INSTRUCTION + "\n\n" + authority_instruction(question_kind)
+        if len(target_repositories) > 1:
+            system += (
+                "\n製品ごとに、その製品に対応する根拠を引用するぽん。"
+                "片方の実装を別の製品に当てはめず、資料が揃わない製品は確認できた範囲を明示するぽん。"
+            )
         if festival is not None:
             system += f"\n対象は{festival}th。別年度を混ぜないぽん。"
         elif definition_question:

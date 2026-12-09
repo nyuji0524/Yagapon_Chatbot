@@ -10,6 +10,7 @@ import unicodedata
 import uuid
 from collections.abc import Iterable
 from itertools import combinations
+from weakref import WeakValueDictionary
 
 import discord
 
@@ -30,6 +31,7 @@ from bot.key_management import (
 )
 
 log = logging.getLogger("yagapon.committee_server")
+_local_position_locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
 _dispatched_component_interactions: set[int] = set()
 
 BUREAU_ROLES = (
@@ -1277,6 +1279,92 @@ async def _sync_email_only_registration(
     return True
 
 
+async def _decide_local_position_request(
+    interaction, *, application_id, member, role, officer_role, embed, approve,
+) -> None:
+    guild_id = interaction.guild.id
+    config = interaction.client.config
+    lock = _local_position_locks.setdefault((guild_id, member.id), asyncio.Lock())
+    async with lock:
+        decision = config.get_local_position_decision(guild_id, application_id)
+        if decision is None:
+            decision = {
+                "approved": approve,
+                "actor_id": interaction.user.id,
+                "member_id": member.id,
+                "role_id": role.id,
+                "applied": False,
+                "panel_updated": False,
+            }
+        if (
+            decision["member_id"] != member.id or decision["role_id"] != role.id
+            or decision["approved"] != approve or decision["panel_updated"]
+        ):
+            await interaction.followup.send("この申請の判定はすでに確定しているぽん。", ephemeral=True)
+            return
+
+        if not decision["applied"]:
+            # Persist the winning decision before changing roles. The same
+            # button can finish an interrupted approval using the original actor.
+            await config.set_local_position_decision(guild_id, application_id, decision)
+            record = None
+            if approve:
+                try:
+                    # A previous attempt may have updated Discord before a
+                    # failure on our side. Read current roles before retrying.
+                    member = await interaction.guild.fetch_member(member.id)
+                    desired_roles = _roles_after_position_approval(member.roles, role, officer_role)
+                    if {item.id for item in desired_roles} != {item.id for item in member.roles}:
+                        await member.edit(roles=desired_roles, reason=f"<@{decision['actor_id']}> による役職承認")
+                except discord.HTTPException:
+                    log.exception("Could not apply local role decision guild=%s application=%s", guild_id, application_id)
+                    await interaction.followup.send(
+                        "承認は記録したけれど、Discordロールを付けられなかったぽん。"
+                        "ボットの権限とロール順を確認して、承認ボタンをもう一度押してほしいぽん。",
+                        ephemeral=True,
+                    )
+                    return
+                record = dict(config.get_members(guild_id).get(str(member.id), {}))
+                record["role"] = _position_role_summary(desired_roles)
+                record["roles"] = _position_role_names(desired_roles)
+                record["firebase_role_sync_queue"] = list(record.get("firebase_role_sync_queue", []))
+                _queue_local_role_for_firebase(
+                    record,
+                    application_id=application_id,
+                    role_name=role.name,
+                    organization_name=_embed_field_value(embed, "担当企画"),
+                    approved_by=decision["actor_id"],
+                )
+            decision["applied"] = True
+            await config.set_local_position_decision(
+                guild_id, application_id, decision, member_record=record,
+            )
+
+        result = "承認" if approve else "却下"
+        result_embed = embed.copy()
+        result_embed.color = discord.Color.green() if approve else discord.Color.red()
+        result_embed.add_field(
+            name="結果", value=f"{'✅' if approve else '❌'} <@{decision['actor_id']}> が{result}", inline=False,
+        )
+        try:
+            await interaction.message.edit(embed=result_embed, view=None)
+        except discord.HTTPException:
+            log.exception("Could not update local role request panel guild=%s application=%s", guild_id, application_id)
+            await interaction.followup.send(
+                "判定は保存したけれど、申請メッセージを更新できなかったぽん。"
+                "同じボタンをもう一度押して表示を更新してほしいぽん。",
+                ephemeral=True,
+            )
+            return
+        decision["panel_updated"] = True
+        await config.set_local_position_decision(guild_id, application_id, decision)
+        await interaction.followup.send("申請を処理したぽん。", ephemeral=True)
+        try:
+            await member.send(f"28th矢上祭実行委員会で申請した **{role.name}** ロールは{result}されました。")
+        except discord.HTTPException:
+            pass
+
+
 async def _handle_position_request(interaction: discord.Interaction, *, approve: bool) -> None:
     permissions = getattr(interaction.user, "guild_permissions", None)
     if not permissions or not permissions.manage_roles:
@@ -1323,20 +1411,25 @@ async def _handle_position_request(interaction: discord.Interaction, *, approve:
     if application_id.startswith("local-") and not is_local_application:
         await interaction.followup.send("暫定申請の確認情報が一致しないぽん。", ephemeral=True)
         return
-    if not is_local_application:
-        try:
-            await interaction.client.committee_backend.decide_application(
-                application_id=application_id,
-                approved=approve,
-                actor_discord_id=interaction.user.id,
-            )
-        except CommitteeBackendError as exc:
-            await interaction.followup.send(
-                "申請状態を更新できなかったぽん。すでに処理済みか、通信に失敗した可能性があるぽん。",
-                ephemeral=True,
-            )
-            log.warning("Committee decision failed id=%s status=%s", application_id, exc.status)
-            return
+    if is_local_application:
+        await _decide_local_position_request(
+            interaction, application_id=application_id, member=member, role=role,
+            officer_role=officer_role, embed=embed, approve=approve,
+        )
+        return
+    try:
+        await interaction.client.committee_backend.decide_application(
+            application_id=application_id,
+            approved=approve,
+            actor_discord_id=interaction.user.id,
+        )
+    except CommitteeBackendError as exc:
+        await interaction.followup.send(
+            "申請状態を更新できなかったぽん。すでに処理済みか、通信に失敗した可能性があるぽん。",
+            ephemeral=True,
+        )
+        log.warning("Committee decision failed id=%s status=%s", application_id, exc.status)
+        return
     if approve:
         try:
             desired_roles = _roles_after_position_approval(
@@ -1350,14 +1443,6 @@ async def _handle_position_request(interaction: discord.Interaction, *, approve:
             position_roles = _position_role_names(desired_roles)
             record["role"] = _position_role_summary(desired_roles)
             record["roles"] = position_roles
-            if is_local_application:
-                _queue_local_role_for_firebase(
-                    record,
-                    application_id=application_id,
-                    role_name=role.name,
-                    organization_name=_embed_field_value(embed, "担当企画"),
-                    approved_by=interaction.user.id,
-                )
             members[str(member.id)] = record
             await interaction.client.config.set_members(guild.id, members)
         except discord.Forbidden:
@@ -1374,14 +1459,13 @@ async def _handle_position_request(interaction: discord.Interaction, *, approve:
         embed.add_field(name="結果", value=f"❌ {interaction.user.mention} が却下", inline=False)
     if interaction.message is not None:
         await interaction.message.edit(embed=embed, view=None)
-    if not is_local_application:
-        try:
-            await interaction.client.committee_backend.acknowledge_decision(
-                guild_id=guild.id,
-                application_id=application_id,
-            )
-        except CommitteeBackendError:
-            log.warning("Could not acknowledge Discord role decision id=%s", application_id)
+    try:
+        await interaction.client.committee_backend.acknowledge_decision(
+            guild_id=guild.id,
+            application_id=application_id,
+        )
+    except CommitteeBackendError:
+        log.warning("Could not acknowledge Discord role decision id=%s", application_id)
     await interaction.followup.send("申請を処理したぽん。", ephemeral=True)
     try:
         result = "承認" if approve else "却下"

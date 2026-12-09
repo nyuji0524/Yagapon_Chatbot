@@ -243,6 +243,7 @@ def build_review_payload(
     head_sha: str,
     marker: str,
     discarded_findings: bool = False,
+    incomplete_input: bool = False,
 ) -> dict:
     severity_labels = {
         "critical": "[🟥blocker]",
@@ -273,11 +274,12 @@ def build_review_payload(
     )
     count_text = f"{count_text}だぽん。" if count_text else "指摘なしだぽん。"
     has_blocker = bool(counts["critical"] or counts["major"])
-    verdict = (
-        "⛔ マージ前に確認・修正してほしい問題があるぽん。"
-        if has_blocker
-        else "✅ LGTM — ブロッキングな問題は見つからなかったぽん。"
-    )
+    if has_blocker:
+        verdict = "⛔ マージ前に確認・修正してほしい問題があるぽん。"
+    elif incomplete_input or discarded_findings:
+        verdict = "⚠️ 要確認。差分の取得範囲または指摘の根拠を確認してほしいぽん。"
+    else:
+        verdict = "✅ LGTM — ブロッキングな問題は見つからなかったぽん。"
     summary = (
         "変更内容を確認し、有効なインライン指摘はありませんでしたぽん。"
         if discarded_findings and not result.findings
@@ -324,6 +326,19 @@ def run_review(
 
     files = github.list_pull_files(repository, pull_number)
     context, allowed_lines = build_review_context(github, repository, pull_request, files)
+    incomplete_input = (
+        len(files) > MAX_FILES
+        or len(files) < int(pull_request.get("changed_files") or 0)
+        or "\n[REVIEW INPUT OMITTED:" in context
+        or any(
+            not file.get("patch")
+            or len(allowed_lines.get(file["filename"], ())) < file.get("additions", 0)
+            or sum(
+                line.startswith("-") for line in (file.get("patch") or "").splitlines()
+            ) < file.get("deletions", 0)
+            for file in files
+        )
+    )
     result = generate_review(context, model, thinking_level, profile)
     original_finding_count = len(result.findings)
     result.findings = validate_findings(result.findings, allowed_lines)
@@ -332,6 +347,7 @@ def run_review(
         head_sha,
         marker,
         discarded_findings=original_finding_count > len(result.findings),
+        incomplete_input=incomplete_input,
     )
     github.create_review(repository, pull_number, payload)
     return "reviewed"

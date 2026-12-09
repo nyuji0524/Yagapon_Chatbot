@@ -17,7 +17,7 @@ from knowledge_sync.draft import (
     stable_filename,
     structure_source,
 )
-from knowledge_sync.drive import DriveChangeTokenExpired, DriveReader
+from knowledge_sync.drive import DriveChangeTokenExpired, DriveDocument, DriveReader
 
 log = logging.getLogger("yagapon.knowledge_sync")
 
@@ -47,6 +47,16 @@ def sync_lock(state_path: Path):
         yield
 
 
+def full_inventory(reader: DriveReader, known_files: dict) -> tuple[list[DriveDocument], str]:
+    # Capture the cursor first so changes during the listing are replayed.
+    token = reader.get_start_page_token()
+    documents = reader.list_all()
+    current_ids = {document.file_id for document in documents}
+    for file_id in known_files.keys() - current_ids:
+        documents.append(DriveDocument(file_id, "", "", "", "", [], removed=True))
+    return documents, token
+
+
 def sync_once(args) -> dict:
     wait_for_recording_idle()
     state_path = Path(os.environ.get("YAGAPON_DRIVE_SYNC_STATE", "/data/drive-sync-state.json"))
@@ -61,24 +71,14 @@ def sync_once(args) -> dict:
     if args.check:
         return {"connection": reader.check_access()}
 
-    if args.full:
-        documents = reader.list_all()
-        new_page_token = reader.get_start_page_token()
-    elif state.get("page_token"):
+    if args.full or not state.get("page_token"):
+        documents, new_page_token = full_inventory(reader, state.get("files", {}))
+    else:
         try:
             documents, new_page_token = reader.list_changes(state["page_token"])
         except DriveChangeTokenExpired:
             log.warning("Drive change token expired; running full reconciliation")
-            documents = reader.list_all()
-            new_page_token = reader.get_start_page_token()
-            current_ids = {document.file_id for document in documents}
-            for file_id, file_state in state.get("files", {}).items():
-                if file_id not in current_ids:
-                    file_state["removed"] = True
-    else:
-        state["page_token"] = reader.get_start_page_token()
-        save_state(state_path, state)
-        return {"initialized": True, "generated": 0, "skipped": 0, "removed": 0}
+            documents, new_page_token = full_inventory(reader, state.get("files", {}))
 
     output_dir.mkdir(parents=True, exist_ok=True)
     generated = 0
@@ -99,6 +99,7 @@ def sync_once(args) -> dict:
         source_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
         previous = state["files"].get(document.file_id, {})
         if previous.get("sha256") == source_hash:
+            previous["removed"] = False
             continue
         changed += 1
         if not args.dry_run:
@@ -146,9 +147,10 @@ def main():
             if not args.watch_interval:
                 raise
             log.exception("Drive differential sync failed; retrying on the next interval")
+        else:
+            args.full = False
         if not args.watch_interval:
             return
-        args.full = False
         time.sleep(args.watch_interval)
 
 
