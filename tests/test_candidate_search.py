@@ -1,0 +1,34 @@
+import sqlite3
+from contextlib import closing
+
+from bot.rag_store import RagStore
+from rag_eval.candidate_file_search import _plan_rows, chunk_metadata
+from rag_eval.compare_candidate import candidate_exact
+
+
+def test_candidate_search_keeps_identity_and_excludes_channel_scoped_matches(tmp_path):
+    path = tmp_path / "rag.sqlite3"
+    store = RagStore(path)
+    for key, scope in (("public", "guild"), ("channel", "channel")):
+        store.upsert_document("documents/" + key, "やがサポ 受付の議事録", [
+            {"key": "document_key", "string_value": key},
+            {"key": "access_scope", "string_value": scope},
+            {"key": "source_type", "string_value": "meeting_minutes"},
+            {"key": "guild_id", "string_value": "7"},
+            {"key": "channel_id", "string_value": "23"},
+            {"key": "festival", "numeric_value": 27},
+        ])
+    public = store.list_evidence_chunks("public")[0]
+    hits = candidate_exact(path, 7, ["やがサポ", "受付"], festival=27)
+    assert [hit.document_key for hit in hits] == [public["chunk_id"]]
+    assert not candidate_exact(path, 8, ["受付"], festival=27)
+    assert not candidate_exact(path, 7, ["やがサポ"], festival=28)
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = _plan_rows(connection)
+        assert len(rows) == 2
+        row = next(row for row in rows if row["document_key"] == "public")
+        metadata = {item["key"]: item.get("string_value", item.get("numeric_value")) for item in chunk_metadata(row)}
+    assert metadata["chunk_id"] == public["chunk_id"]
+    assert metadata["content_hash"] == public["content_hash"]
+    assert len(metadata) <= 20

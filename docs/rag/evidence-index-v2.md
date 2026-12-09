@@ -150,6 +150,23 @@ remote name, content hash and commit-pinned citation. Inspect
 mirror; a completed build can still contain gaps. Keep the candidate private
 and separate from the running bot.
 
+For a separate online evaluation, upload the completed candidate and run the
+same cases against both stores. The working directory should contain the
+SQLite backup as `mirror.sqlite3` and the rebuilt output as `candidate/`.
+
+```sh
+python -m rag_eval.candidate_file_search --candidate-dir work/candidate
+python -m rag_eval.compare_candidate --work-dir work --guild-id GUILD_ID \
+  --cases docs/rag-eval-cases.yaml
+```
+
+The tools keep the active store configuration untouched. Each remote document
+has the same logical `chunk_id` and content hash as the local row. File Search
+can subdivide those documents internally at its 512-token limit. The upload
+verifies the active documents against the expected IDs and hashes before
+evaluation. The comparison uses the guild-visible principal and reports
+scores and citation counts without exporting the source text or answers.
+
 - Every active File Search item has one `chunk_id` that exists in SQLite.
 - Text and `content_hash` agree across both backends.
 - Festival, product, evidence class, and ACL distributions match the source
