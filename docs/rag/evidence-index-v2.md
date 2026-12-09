@@ -133,6 +133,23 @@ full rebuild happens before cutover.
 
 ## Cutover checks
 
+Use a matched SQLite backup and source-index checkpoint to build a separate
+local candidate before allocating a new File Search store:
+
+```sh
+python -m rag_eval.rebuild_shadow --db mirror.sqlite3 --source-state source-index-state.json \
+  --output-dir rag-candidate --guild-id GUILD_ID
+```
+
+The output directory must be new. It is private and contains a candidate
+SQLite index and a counts-only `complete.json` report. The source DB is opened
+read-only. The candidate excludes code history, test sources, and records
+without a known ACL. GitHub source provenance must match the checkpoint's
+remote name, content hash and commit-pinned citation. Inspect
+`unverified_source` before evaluating coverage. Compare counts with the input
+mirror; a completed build can still contain gaps. Keep the candidate private
+and separate from the running bot.
+
 - Every active File Search item has one `chunk_id` that exists in SQLite.
 - Text and `content_hash` agree across both backends.
 - Festival, product, evidence class, and ACL distributions match the source

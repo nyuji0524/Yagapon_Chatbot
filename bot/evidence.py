@@ -23,6 +23,12 @@ TARGET_CHUNK_TOKENS = 600
 MAX_CHUNK_TOKENS = 800
 
 
+def source_document_key(repository: str, path: str, part: int) -> str:
+    """Keep transport parts distinct without including their citation lines."""
+    identity = f"source-part:{repository}:{path}:{part}"
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+
+
 class EvidenceClass(StrEnum):
     CANONICAL = "canonical"
     CURRENT_RUNTIME = "current_runtime"
