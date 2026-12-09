@@ -547,6 +547,65 @@ async def test_retranscribed_replay_marks_interrupted_checkpoint(tmp_path, monke
 
 
 @pytest.mark.asyncio
+async def test_replay_resume_reuses_durable_chunks_after_restart(tmp_path, monkeypatch):
+    from bot.voice import VoiceSession
+
+    monkeypatch.setenv("YAGAPON_RECORDING_DIR", str(tmp_path / "recordings"))
+    monkeypatch.setenv("YAGAPON_TRANSCRIPT_DIR", str(tmp_path / "transcripts"))
+    monkeypatch.setenv("YAGAPON_REPLAY_DIR", str(tmp_path / "replays"))
+    _recording(tmp_path)
+    artifact = find_recording_artifact("session-long")
+    channel = SimpleNamespace(id=50, guild=SimpleNamespace(id=123), send=AsyncMock())
+    bot = _replay_bot()
+    provider = AsyncMock(side_effect=[["先に完了した区間"], None, ["再開した区間"]])
+    manager = RecordingReplayManager(bot)
+
+    async def run(job, source, _channel, **_kwargs):
+        job.status = "running"
+        manager._stage(job, "transcribing")
+        session = VoiceSession.__new__(VoiceSession)
+        session.recording_sink = ReadOnlyReplaySink(source, job.target_guild_id, job.id)
+        session._transcribe_final_audio = provider
+        first = await session._transcribe_final_chunk(b"first", "Speaker", prefer_dedicated=False)
+        second = await session._transcribe_final_chunk(b"second", "Speaker", prefer_dedicated=False)
+        assert first == ["先に完了した区間"]
+        if second is not None:
+            assert second == ["再開した区間"]
+            job.status = "completed"
+            manager._stage(job, "completed")
+
+    monkeypatch.setattr(manager, "_run", run)
+    original = manager.start(artifact=artifact, target_channel=channel, retranscribe=True)
+    await asyncio.gather(*manager._tasks)
+    assert provider.await_count == 2
+
+    manager = RecordingReplayManager(bot)
+    monkeypatch.setattr(manager, "_run", run)
+    other_channel = SimpleNamespace(id=51, guild=channel.guild)
+    with pytest.raises(ValueError, match="チャンネル"):
+        manager.resume(original.id, artifact=artifact, target_channel=other_channel)
+    resumed = manager.resume(original.id, artifact=artifact, target_channel=channel)
+    assert resumed.id == original.id
+    await asyncio.gather(*manager._tasks)
+    assert resumed.status == "completed"
+    assert [call.args[0] for call in provider.await_args_list] == [b"first", b"second", b"second"]
+
+
+def test_resume_rejects_jobs_interrupted_after_publication_started(tmp_path, monkeypatch):
+    monkeypatch.setenv("YAGAPON_REPLAY_DIR", str(tmp_path / "replays"))
+    manager = RecordingReplayManager(_replay_bot())
+    job = ReplayJob(
+        id="replay-publishing", source_session_id="session-long",
+        source_guild_id=123, target_guild_id=123, target_channel_id=50,
+        retranscribe=True, status="running", stage="publishing",
+    )
+    manager._persist_job(job)
+    channel = SimpleNamespace(id=50, guild=SimpleNamespace(id=123))
+    with pytest.raises(ValueError, match="公開前"):
+        manager.resume(job.id, artifact=None, target_channel=channel)
+
+
+@pytest.mark.asyncio
 async def test_replay_checkpoints_partial_drive_success_with_retry_stable_key(
     tmp_path, monkeypatch
 ):

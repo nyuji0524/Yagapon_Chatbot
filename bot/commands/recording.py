@@ -142,6 +142,40 @@ def register(bot):
             ephemeral=True,
         )
 
+    @group.command(name="resume", description="中断した文字起こしジョブを保存済みの進捗から再開する")
+    @discord.default_permissions(administrator=True)
+    @discord.option("job_id", description="中断した議事録作成ジョブID（replay-…）")
+    async def recording_resume(ctx: discord.ApplicationContext, job_id: str):
+        if not await require_guild_admin(ctx):
+            return
+        from bot.voice import has_active_voice_sessions
+
+        await ctx.defer(ephemeral=True)
+        if has_active_voice_sessions():
+            await ctx.followup.send("録音の保存が完了してから再開してほしいぽん。", ephemeral=True)
+            return
+        manager = bot.recording_replays
+        try:
+            previous = manager.get(job_id)
+            if (
+                previous is None
+                or previous.source_guild_id != ctx.guild_id
+                or previous.target_guild_id != ctx.guild_id
+                or previous.target_channel_id != ctx.channel.id
+            ):
+                raise ValueError("このチャンネルで再開できるジョブが見つかりません")
+            artifact = await asyncio.to_thread(find_recording_artifact, previous.source_session_id)
+            if has_active_voice_sessions():
+                raise RuntimeError("録音の保存が完了してから再開してください")
+            job = manager.resume(job_id, artifact=artifact, target_channel=ctx.channel)
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            await ctx.followup.send(f"再開できません: {exc}", ephemeral=True)
+            return
+        await ctx.followup.send(
+            f"ジョブ `{job.id}` を再開したぽん。保存済みの文字起こし区間を再利用するぽん。",
+            ephemeral=True,
+        )
+
     @group.command(name="list", description="再生できる長時間録音を確認する")
     @discord.default_permissions(administrator=True)
     async def recording_list(ctx: discord.ApplicationContext):

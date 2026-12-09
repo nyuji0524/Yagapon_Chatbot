@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -263,6 +264,7 @@ class ReplayJob:
     transcript_path: str = ""
     drive_minutes_url: str = ""
     drive_transcript_url: str = ""
+    stopped_stage: str = ""
 
     def public_dict(self) -> dict:
         value = asdict(self)
@@ -652,6 +654,32 @@ class ReadOnlyReplaySink:
     def read_timeline_audio(self, segment: RecordingTimelineSegment) -> bytes:
         return read_recording_timeline_audio(self.artifact.session_dir, segment)
 
+    async def transcribe_chunk(self, audio: bytes, speaker: str, *, prefer_dedicated: bool, transcribe):
+        """Commit a complete response before the next audio chunk can start."""
+        def checkpoint_path() -> Path:
+            digest = hashlib.sha256(
+                json.dumps(["v1", speaker, prefer_dedicated]).encode("utf-8") + b"\0"
+            )
+            digest.update(audio)
+            return self.session_dir / "transcription-chunks" / f"{digest.hexdigest()}.json"
+
+        def load(path: Path) -> list[str] | None:
+            try:
+                texts = json.loads(path.read_text(encoding="utf-8"))["texts"]
+            except (OSError, ValueError, KeyError, TypeError):
+                return None
+            if isinstance(texts, list) and all(isinstance(text, str) for text in texts):
+                return texts
+            return None
+
+        path = await asyncio.to_thread(checkpoint_path)
+        texts = await asyncio.to_thread(load, path)
+        if texts is None:
+            texts = await transcribe(audio, speaker, prefer_dedicated=prefer_dedicated)
+            if texts is not None:
+                await asyncio.to_thread(_atomic_json_write, path, {"texts": texts})
+        return texts
+
     def _write_metadata(self, status: str, **extra) -> None:
         current = {}
         if self._metadata_path.exists():
@@ -787,8 +815,39 @@ class RecordingReplayManager:
             created_at=now,
             updated_at=now,
         )
-        self.jobs[job.id] = job
+        return self._schedule(job, artifact, target_channel, review_actor=review_actor)
+
+    def resume(self, job_id: str, *, artifact: RecordingArtifact, target_channel) -> ReplayJob:
+        if self._closing or self.active():
+            raise RuntimeError("別の処理が終わってから再開してください")
+        job = self.get(job_id)
+        if (
+            job is None
+            or job.target_guild_id != target_channel.guild.id
+            or job.source_guild_id != target_channel.guild.id
+            or job.target_channel_id != target_channel.id
+        ):
+            raise ValueError("このチャンネルで再開できるジョブが見つかりません")
+        if job.review_only or not job.retranscribe or (
+            job.status not in {"interrupted", "failed"}
+            or job.stopped_stage not in {"queued", "preparing", "transcribing", "generating_minutes"}
+        ):
+            raise ValueError("公開前に中断・失敗した通常ジョブだけ再開できます")
+        if (artifact.session_id, artifact.source_guild_id) != (job.source_session_id, job.source_guild_id):
+            raise ValueError("元の録音を確認できません")
+        validate_recording_artifact_for_replay(
+            artifact, retranscribe=True, config=getattr(self.bot, "config", None),
+        )
+        job.status = "queued"
+        job.stage = "queued"
+        job.stopped_stage = ""
+        job.error_type = ""
+        job.updated_at = datetime.now(timezone.utc).isoformat()
+        return self._schedule(job, artifact, target_channel)
+
+    def _schedule(self, job: ReplayJob, artifact: RecordingArtifact, target_channel, *, review_actor=None):
         self._persist_job(job)
+        self.jobs[job.id] = job
         task = asyncio.create_task(
             self._run(
                 job,
@@ -841,7 +900,10 @@ class RecordingReplayManager:
             job = ReplayJob(**stored)
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             return None
+        if job.id != job_id:
+            return None
         if job.status in {"queued", "running"}:
+            job.stopped_stage = job.stage
             job.status = "interrupted"
             job.stage = "interrupted"
             job.error_type = "ProcessRestarted"
@@ -1238,6 +1300,7 @@ class RecordingReplayManager:
             )
         except asyncio.CancelledError:
             interrupted_stage = job.stage
+            job.stopped_stage = interrupted_stage
             job.status = "interrupted"
             job.stage = "interrupted"
             job.error_type = "CancelledError"
@@ -1254,6 +1317,7 @@ class RecordingReplayManager:
             raise
         except Exception as exc:
             failed_stage = job.stage
+            job.stopped_stage = failed_stage
             job.status = "failed"
             job.stage = "failed"
             job.error_type = type(exc).__name__
