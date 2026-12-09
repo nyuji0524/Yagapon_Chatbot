@@ -1820,6 +1820,24 @@ async def test_stt_drain_timeout_does_not_start_final_reprocessing():
 
 
 @pytest.mark.asyncio
+async def test_capture_alert_timeout_does_not_disable_required_sink_io(monkeypatch):
+    session = VoiceSession(SimpleNamespace(), 1, SimpleNamespace(), VoiceMode.LISTEN)
+    run_sink_worker = session._run_sink_worker
+
+    async def short_timeout(callback, *args, **options):
+        options["timeout"] = 0.1
+        return await run_sink_worker(callback, *args, **options)
+
+    monkeypatch.setattr(session, "_run_sink_worker", short_timeout)
+    monkeypatch.setattr(session, "_persist_capture_alert_state_sync", lambda: time.sleep(0.3))
+
+    await session._persist_capture_alert_state()
+
+    assert not session._sink_io_stalled
+    assert await run_sink_worker(lambda: "durable checkpoint", timeout=1) == "durable checkpoint"
+
+
+@pytest.mark.asyncio
 async def test_stop_recording_timeout_avoids_sink_reentry_and_blocks_processing(monkeypatch):
     monkeypatch.setenv("YAGAPON_STOP_RECORDING_TIMEOUT_SECONDS", "0.01")
     session = VoiceSession(SimpleNamespace(), 1, SimpleNamespace(), VoiceMode.LISTEN)

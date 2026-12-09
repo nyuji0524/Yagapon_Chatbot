@@ -620,6 +620,7 @@ class VoiceSession:
                     self.channel.name,
                     self.mode.value,
                     timeout=10.0,
+                    background_writes=True,
                     channel_id=getattr(self.channel, "id", None),
                     category_id=getattr(self.channel, "category_id", None),
                     category_name=getattr(
@@ -779,6 +780,7 @@ class VoiceSession:
                     self.channel.name,
                     self.mode.value,
                     timeout=cleanup_timeout,
+                    background_writes=True,
                     channel_id=getattr(self.channel, "id", None),
                     category_id=getattr(self.channel, "category_id", None),
                     category_name=getattr(getattr(self.channel, "category", None), "name", ""),
@@ -1027,15 +1029,15 @@ class VoiceSession:
 
     async def _persist_capture_alert_state(self) -> None:
         """Bound alert metadata I/O so a stuck disk cannot freeze Discord."""
-        if self._sink_io_stalled:
+        if self._sink_io_stalled or self._sink_worker_count():
             return
         try:
             await self._run_sink_worker(
                 self._persist_capture_alert_state_sync,
                 timeout=1.0,
+                stall_on_timeout=False,
             )
         except TimeoutError:
-            self._sink_io_stalled = True
             log.error(
                 "Capture alert metadata I/O timed out guild=%s session=%s",
                 self.guild_id,
@@ -1088,6 +1090,7 @@ class VoiceSession:
         callback,
         *args,
         timeout: float | None = None,
+        stall_on_timeout: bool = True,
         **kwargs,
     ):
         """Run sink I/O without ever re-entering its lock during cancellation.
@@ -1159,7 +1162,8 @@ class VoiceSession:
         try:
             return await asyncio.wait_for(awaited, timeout=max(0.1, timeout))
         except TimeoutError:
-            self._sink_io_stalled = True
+            if stall_on_timeout:
+                self._sink_io_stalled = True
             raise
 
     async def _activate_capture_alert(
@@ -1487,6 +1491,7 @@ class VoiceSession:
                     self.channel.name,
                     self.mode.value,
                     timeout=timeout,
+                    background_writes=True,
                     channel_id=getattr(self.channel, "id", None),
                     category_id=getattr(self.channel, "category_id", None),
                     category_name=getattr(
