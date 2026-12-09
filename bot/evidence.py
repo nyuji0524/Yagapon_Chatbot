@@ -23,6 +23,12 @@ TARGET_CHUNK_TOKENS = 600
 MAX_CHUNK_TOKENS = 800
 
 
+def source_document_key(repository: str, path: str, part: int) -> str:
+    """Keep transport parts distinct without including their citation lines."""
+    identity = f"source-part:{repository}:{path}:{part}"
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+
+
 class EvidenceClass(StrEnum):
     CANONICAL = "canonical"
     CURRENT_RUNTIME = "current_runtime"
@@ -143,7 +149,7 @@ _PRODUCT_TERMS = {
 
 
 def product_ids_for(metadata: Mapping[str, object], text: str = "") -> tuple[str, ...]:
-    """Return stable multi-product tags, preserving an explicit declaration."""
+    """Combine explicit tags and repository identity with local topic text."""
     values: list[str] = []
     explicit_many = metadata.get("product_ids")
     if isinstance(explicit_many, (list, tuple, set)):
@@ -166,13 +172,7 @@ def product_ids_for(metadata: Mapping[str, object], text: str = "") -> tuple[str
         "discord_conversation",
         "knowledge_repository",
     }:
-        haystack = " ".join(
-            (
-                str(metadata.get("title") or ""),
-                str(metadata.get("channel_name") or ""),
-                text,
-            )
-        ).casefold()
+        haystack = text.casefold()
         for product_id, terms in _PRODUCT_TERMS.items():
             if any(term in haystack for term in terms):
                 values.append(product_id)
@@ -247,6 +247,7 @@ _STRUCTURAL_BOUNDARY = re.compile(
     r"(?:interface|type|enum)\s+|(?:GET|POST|PUT|PATCH|DELETE)\s+/|"
     r"\[[^\]\n]{1,120}\]:\s*)"
 )
+_MARKDOWN_HEADING = re.compile(r"(?m)^[ \t]{0,3}#{1,6}[ \t]+\S[^\n]*")
 
 
 def _strip_transport_header(text: str, source_type: str) -> str:
@@ -314,7 +315,8 @@ def chunks_for_document(text: str, metadata: Mapping[str, object]) -> tuple[Evid
     if not body.strip():
         return ()
     packed = _source_spans(body)
-    product_ids = product_ids_for(metadata, body)
+    headings = list(_MARKDOWN_HEADING.finditer(body))
+    heading_offsets = [heading.start() for heading in headings]
     authority = str(metadata.get("authority") or "unknown").strip().casefold()
     status = str(metadata.get("status") or "unknown").strip().casefold()
     raw_access_scope = str(metadata.get("access_scope") or "unknown").strip().casefold()
@@ -332,6 +334,9 @@ def chunks_for_document(text: str, metadata: Mapping[str, object]) -> tuple[Evid
         start += len(excerpt) - len(excerpt.lstrip())
         end -= len(excerpt) - len(excerpt.rstrip())
         chunk_text = body[start:end]
+        heading_index = bisect_right(heading_offsets, start) - 1
+        heading = headings[heading_index].group() if heading_index >= 0 else ""
+        product_ids = product_ids_for(metadata, f"{heading}\n{chunk_text}")
         content_hash = hashlib.sha256(chunk_text.encode("utf-8")).hexdigest()
         occurrence = seen_hashes.get(content_hash, 0)
         seen_hashes[content_hash] = occurrence + 1

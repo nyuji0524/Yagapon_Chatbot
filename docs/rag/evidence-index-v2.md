@@ -38,10 +38,17 @@ stored with multiple identities.
 and the occurrence count of identical content. It stays stable when an
 unchanged chunk moves within a document.
 
+GitHub source document keys use the repository, path, and transport part
+ordinal. Ending line and commit changes therefore preserve the IDs of
+unchanged chunks within a part. Moving a chunk across transport parts can
+change its ID. Rebuild the shadow index before cutover to apply the new keys
+consistently to sources that were already indexed.
+
 ## Products and evidence classes
 
 `product_ids[]` is assigned during ingestion from explicit metadata, a central
-repository-to-product mapping, and source-level tags. Discord, minutes, and
+repository-to-product mapping, and the chunk text with its nearest Markdown
+heading. Explicit tags are inherited by every chunk. Discord, minutes, and
 Knowledge may belong to several products. Retrieval must not reduce a
 comparison question to the first matching repository.
 
@@ -125,6 +132,40 @@ full rebuild happens before cutover.
   citation, and model modules.
 
 ## Cutover checks
+
+Use a matched SQLite backup and source-index checkpoint to build a separate
+local candidate before allocating a new File Search store:
+
+```sh
+python -m rag_eval.rebuild_shadow --db mirror.sqlite3 --source-state source-index-state.json \
+  --output-dir rag-candidate --guild-id GUILD_ID
+```
+
+The output directory must be new. It is private and contains a candidate
+SQLite index and a counts-only `complete.json` report. The source DB is opened
+read-only. The candidate excludes code history, test sources, and records
+without a known ACL. GitHub source provenance must match the checkpoint's
+remote name, content hash and commit-pinned citation. Inspect
+`unverified_source` before evaluating coverage. Compare counts with the input
+mirror; a completed build can still contain gaps. Keep the candidate private
+and separate from the running bot.
+
+For a separate online evaluation, upload the completed candidate and run the
+same cases against both stores. The working directory should contain the
+SQLite backup as `mirror.sqlite3` and the rebuilt output as `candidate/`.
+
+```sh
+python -m rag_eval.candidate_file_search --candidate-dir work/candidate
+python -m rag_eval.compare_candidate --work-dir work --guild-id GUILD_ID \
+  --cases docs/rag-eval-cases.yaml
+```
+
+The tools keep the active store configuration untouched. Each remote document
+has the same logical `chunk_id` and content hash as the local row. File Search
+can subdivide those documents internally at its 512-token limit. The upload
+verifies the active documents against the expected IDs and hashes before
+evaluation. The comparison uses the guild-visible principal and reports
+scores and citation counts without exporting the source text or answers.
 
 - Every active File Search item has one `chunk_id` that exists in SQLite.
 - Text and `content_hash` agree across both backends.
