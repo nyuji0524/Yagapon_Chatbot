@@ -92,6 +92,9 @@ def _mentioned_bot_role_ids(message: discord.Message, bot_user) -> tuple[int, ..
 
 def _is_rag_invocation(message: discord.Message, bot_user) -> bool:
     """Whether a Discord message explicitly addresses this bot."""
+    # Pycord's mentioned_in() also matches @everyone and @here.
+    if message.mention_everyone:
+        return False
     return bool(bot_user and (bot_user.mentioned_in(message) or _mentioned_bot_role_ids(message, bot_user)))
 
 
@@ -938,6 +941,8 @@ class YagaPon(discord.Bot):
         )
 
         # スマートリアクション (別モジュールで処理)
+        if message.mention_everyone:
+            return
         try:
             from bot.reactions import maybe_react
 

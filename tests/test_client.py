@@ -56,6 +56,7 @@ def test_same_name_role_assigned_to_bot_is_an_invocation():
     message = SimpleNamespace(
         guild=SimpleNamespace(me=bot_member),
         role_mentions=[role],
+        mention_everyone=False,
     )
     bot_user = SimpleNamespace(
         name="おしゃべりやがぽん",
@@ -77,6 +78,7 @@ def test_unassigned_or_differently_named_role_does_not_invoke_bot():
     message = SimpleNamespace(
         guild=SimpleNamespace(me=bot_member),
         role_mentions=[mentioned_role],
+        mention_everyone=False,
     )
     bot_user = SimpleNamespace(
         name="おしゃべりやがぽん",
@@ -86,6 +88,14 @@ def test_unassigned_or_differently_named_role_does_not_invoke_bot():
 
     assert _mentioned_bot_role_ids(message, bot_user) == ()
     assert _is_rag_invocation(message, bot_user) is False
+
+
+@pytest.mark.parametrize("mention_everyone", [True, False])
+def test_broadcast_mention_suppresses_even_a_direct_bot_mention(mention_everyone):
+    message = SimpleNamespace(mention_everyone=mention_everyone)
+    bot_user = SimpleNamespace(mentioned_in=lambda _message: True)
+
+    assert _is_rag_invocation(message, bot_user) is (not mention_everyone)
 
 
 def test_voice_reference_collection_requires_active_vc_identity():
