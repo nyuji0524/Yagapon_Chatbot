@@ -1944,7 +1944,7 @@ async def test_startup_quarantines_stale_capture_and_notifies_only_once(
     assert metadata["orphan_notification_status"] == "sent"
     channel.send.assert_awaited_once()
     notice = channel.send.await_args
-    assert "review_only:True" in notice.args[0]
+    assert "/recording review session_id:" in notice.args[0]
     assert notice.kwargs["silent"] is False
     _assert_mentions_disabled(notice.kwargs["allowed_mentions"])
 

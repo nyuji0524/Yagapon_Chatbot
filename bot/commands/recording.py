@@ -1,4 +1,4 @@
-"""Operator commands for non-destructive archived recording tests."""
+"""Discord recording and minutes commands."""
 
 import asyncio
 
@@ -20,7 +20,7 @@ async def _require_operator(ctx, bot) -> bool:
         return False
     if not await bot.is_owner(ctx.author):
         await ctx.respond(
-            "録音の横断テストはBot所有者のみ実行できます。",
+            "この操作にはサーバー管理者とBot所有者の両方の権限が必要です。",
             ephemeral=True,
         )
         return False
@@ -28,13 +28,12 @@ async def _require_operator(ctx, bot) -> bool:
 
 
 def register(bot):
-    group = bot.create_group("recording", "保存済み録音の確認・議事録作成")
+    group = bot.create_group("recording", "録音の確認・議事録の作成と再開")
 
     @group.command(
-        name="import_drive",
+        name="drive",
         description="Driveの録音URLから文字起こしと議事録を作成する",
     )
-    @discord.default_permissions(administrator=True)
     @discord.option(
         "drive_url",
         description="drive_set配下に置いた音声・動画ファイルの共有URL",
@@ -45,7 +44,7 @@ def register(bot):
         description="通常は低コスト。重要会議だけ高精度を選択",
         choices=[
             discord.OptionChoice("標準（低コスト・推奨）", "standard"),
-            discord.OptionChoice("高精度（話者分離・高コスト）", "high_accuracy"),
+            discord.OptionChoice("高精度（高コスト）", "high_accuracy"),
         ],
         default="standard",
     )
@@ -97,53 +96,110 @@ def register(bot):
             return
         await ctx.followup.send(
             f"Drive録音 **{imported.source_name}** を保存し、ジョブ `{job.id}` を開始しました。"
-            "完了後にこのチャンネルへ文字起こし・要約・議事録を投稿します。",
+            f"完了後にこのチャンネルへ文字起こし・要約・議事録を投稿します。\n進捗確認 `/recording job job_id:{job.id}`",
             ephemeral=True,
         )
 
+    @group.command(name="job", description="このチャンネルで開始した議事録作成の進捗を確認（管理者）")
+    @discord.option("job_id", description="開始時に表示されたジョブID（replay-…）")
+    async def recording_job(ctx: discord.ApplicationContext, job_id: str):
+        if not await require_guild_admin(ctx):
+            return
+        await ctx.defer(ephemeral=True)
+        job = await asyncio.to_thread(bot.recording_replays.get, job_id)
+        if not job or (job.source_guild_id, job.target_guild_id, job.target_channel_id) != (
+            ctx.guild_id,
+            ctx.guild_id,
+            ctx.channel.id,
+        ):
+            await ctx.followup.send("このチャンネルのジョブが見つかりません。", ephemeral=True)
+            return
+        labels = {
+            "queued": "待機中",
+            "preparing": "準備中",
+            "transcribing": "文字起こし中",
+            "loading_transcript": "文字起こしを読み込み中",
+            "generating_minutes": "議事録作成中",
+            "generating_partial_minutes": "参考議事録作成中",
+            "publishing": "保存・投稿中",
+            "completed": "完了",
+            "partial_minutes_completed": "参考議事録作成完了",
+            "review_completed": "確認用文字起こし完了",
+            "failed": "失敗",
+            "interrupted": "中断",
+        }
+        message = f"ジョブ `{job.id}` — {labels.get(job.stage, job.stage)}"
+        if job.stopped_stage:
+            message += f"（停止時の処理：{labels.get(job.stopped_stage, job.stopped_stage)}）"
+        if job.can_resume():
+            message += f"\n`/recording resume job_id:{job.id}` で再開できます。"
+        await ctx.followup.send(message, ephemeral=True)
+
     @group.command(name="minutes", description="保存済み録音から文字起こしと議事録を作成する")
-    @discord.default_permissions(administrator=True)
     @discord.option("session_id", description="/leave で表示されたセッションID")
     @discord.option(
         "quality",
         description="通常は低コスト。重要会議だけ高精度を選択",
         choices=[
             discord.OptionChoice("標準（低コスト・推奨）", "standard"),
-            discord.OptionChoice("高精度（話者分離・高コスト）", "high_accuracy"),
+            discord.OptionChoice("高精度（高コスト）", "high_accuracy"),
         ],
         default="standard",
+    )
+    @discord.option(
+        "source",
+        description="通常はこのサーバーの音声を選択",
+        choices=[
+            discord.OptionChoice("このサーバーの音声", "audio"),
+            discord.OptionChoice("保存済み文字起こしを再利用（Bot所有者）", "transcript"),
+            discord.OptionChoice("他サーバーの音声をこのチャンネルに出力（Bot所有者）", "other_audio"),
+            discord.OptionChoice("他サーバーの文字起こしをこのチャンネルに出力（Bot所有者）", "other_transcript"),
+        ],
+        default="audio",
     )
     async def recording_minutes(
         ctx: discord.ApplicationContext,
         session_id: str,
         quality: str = "standard",
+        source: str = "audio",
     ):
-        if not await require_guild_admin(ctx):
+        if source == "audio":
+            if not await require_guild_admin(ctx):
+                return
+        elif not await _require_operator(ctx, bot):
             return
         await ctx.defer(ephemeral=True)
         try:
             artifact = await asyncio.to_thread(find_recording_artifact, session_id)
-            if artifact.source_guild_id != ctx.guild_id:
-                raise ValueError("このサーバーで保存された録音ではありません")
+            cross_guild = source in {"other_audio", "other_transcript"}
+            if (artifact.source_guild_id != ctx.guild_id) != cross_guild:
+                raise ValueError("選択した保存元に録音がありません")
+            if not artifact.raw_bytes:
+                raise ValueError("元音声が残っていないため、この録音は再処理できません")
+            if artifact.capture_integrity_failed:
+                raise ValueError("中断録音はBot所有者が元のチャンネルで `/recording review` を使ってください")
+            reuse = source in {"transcript", "other_transcript"}
             job = bot.recording_replays.start(
                 artifact=artifact,
                 target_channel=ctx.channel,
-                retranscribe=True,
+                retranscribe=not reuse,
                 transcription_quality=quality,
                 review_only=False,
             )
         except (FileNotFoundError, ValueError, RuntimeError) as exc:
-            await ctx.followup.send(f"開始できません: {exc}", ephemeral=True)
+            reason = str(exc)
+            if "retranscribe=true" in reason:
+                reason = "完全な文字起こしを確認できません。保存元で音声を選択してください。"
+            await ctx.followup.send(f"開始できません: {reason}", ephemeral=True)
             return
+        method = "文字起こし再利用" if reuse else ("高精度" if quality == "high_accuracy" else "標準")
+        progress = f"ジョブ `{job.id}`" if cross_guild else f"進捗確認 `/recording job job_id:{job.id}`"
         await ctx.followup.send(
-            f"議事録作成ジョブ `{job.id}` を開始したぽん。"
-            f"文字起こし: **{'高精度' if quality == 'high_accuracy' else '標準（低コスト）'}**。"
-            "録音は削除せず、完了後にこのチャンネルへ議事録と文字起こしを投稿するぽん。",
+            f"議事録作成を開始しました（{method}）。完了後にこのチャンネルへ議事録と文字起こしを投稿します。\n{progress}",
             ephemeral=True,
         )
 
     @group.command(name="resume", description="中断した文字起こしジョブを保存済みの進捗から再開する")
-    @discord.default_permissions(administrator=True)
     @discord.option("job_id", description="中断した議事録作成ジョブID（replay-…）")
     async def recording_resume(ctx: discord.ApplicationContext, job_id: str):
         if not await require_guild_admin(ctx):
@@ -156,7 +212,7 @@ def register(bot):
             return
         manager = bot.recording_replays
         try:
-            previous = manager.get(job_id)
+            previous = await asyncio.to_thread(manager.get, job_id)
             if (
                 previous is None
                 or previous.source_guild_id != ctx.guild_id
@@ -176,121 +232,61 @@ def register(bot):
             ephemeral=True,
         )
 
-    @group.command(name="list", description="再生できる長時間録音を確認する")
-    @discord.default_permissions(administrator=True)
-    async def recording_list(ctx: discord.ApplicationContext):
-        if not await _require_operator(ctx, bot):
+    @group.command(name="list", description="保存済みの録音を新しい順に確認（管理者）")
+    @discord.option("page", description="ページ番号（1から）", min_value=1, default=1)
+    @discord.option("all_servers", description="他サーバーを含める（Bot所有者のみ）", default=False)
+    async def recording_list(ctx: discord.ApplicationContext, page: int = 1, all_servers: bool = False):
+        if all_servers:
+            if not await _require_operator(ctx, bot):
+                return
+        elif not await require_guild_admin(ctx):
             return
         await ctx.defer(ephemeral=True)
-        artifacts = await asyncio.to_thread(list_recording_artifacts)
-        if not artifacts:
-            await ctx.followup.send("再生可能な録音または文字起こしはありません。", ephemeral=True)
-            return
-        lines = []
-        for item in artifacts[:15]:
-            sources = []
-            if item.raw_bytes:
-                pcm_label = f"PCM {_duration(item.estimated_seconds)}"
-                if (
-                    not item.raw_integrity_valid
-                    or not item.raw_manifest_verified
-                    or item.capture_integrity_failed
-                ):
-                    pcm_label += "（⚠️ 自動処理不可・要確認）"
-                sources.append(pcm_label)
-            if item.transcript_bytes:
-                sources.append("文字起こし")
-            candidate = (
-                f"`{item.session_id}`\n"
-                f"　{item.channel_name} / guild `{item.source_guild_id}` / "
-                f"{', '.join(sources)} / {item.status}"
-            )
-            if sum(len(line) for line in lines) + len(candidate) > 1700:
-                break
-            lines.append(candidate)
-        await ctx.followup.send(
-            "**保存済み録音（長い順）**\n" + "\n".join(lines),
-            ephemeral=True,
+        items = await asyncio.to_thread(list_recording_artifacts)
+        items = sorted(
+            (x for x in items if x.raw_bytes and (all_servers or x.source_guild_id == ctx.guild_id)),
+            key=lambda x: x.started_at,
+            reverse=True,
         )
+        pages = max(1, (len(items) + 7) // 8)
+        if not items or not 1 <= page <= pages:
+            await ctx.followup.send(f"このページに録音はありません（全{pages}ページ）。", ephemeral=True)
+            return
+        lines = [f"**保存済み録音　{page}/{pages}**　新しい順・音声時間は最長トラックの概算"]
+        for item in items[(page - 1) * 8 : page * 8]:
+            scope = f" / {item.source_guild_id}" if all_servers else ""
+            state = "中断・要確認" if item.capture_integrity_failed else "保存済み"
+            if not item.raw_integrity_valid or not item.raw_manifest_verified:
+                state = "整合性要確認"
+            lines.append(
+                f"`{item.session_id}` {item.channel_name[:40]}{scope}\n"
+                f"{_duration(item.estimated_seconds)} / {item.raw_bytes / 1048576:.1f} MiB / {state}"
+            )
+        lines.append("通常は `/recording minutes`、中断時はBot所有者が `/recording review`。")
+        await ctx.followup.send("\n".join(lines), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
-    @group.command(name="replay", description="/leave 相当の議事録生成を非破壊で再実行する")
-    @discord.default_permissions(administrator=True)
+    @group.command(name="review", description="中断録音を元のチャンネルで確認。Drive保存なし（Bot所有者）")
     @discord.option("session_id", description="/recording list に表示されたセッションID")
     @discord.option(
-        "retranscribe",
-        description="PCMから文字起こしもやり直す（時間とAPI枠を使用）",
-        type=bool,
-        default=False,
-    )
-    @discord.option(
-        "review_only",
-        description="中断録音を確認専用で文字起こし（外部保存・議事録生成なし）",
-        type=bool,
-        default=False,
+        "output",
+        description="保存範囲から作成する資料",
+        choices=[
+            discord.OptionChoice("文字起こしのみ", "transcript"),
+            discord.OptionChoice("文字起こしと参考議事録", "minutes"),
+        ],
+        default="transcript",
     )
     @discord.option(
         "quality",
-        description="再文字起こし時の品質（既存文字起こし再利用時は課金なし）",
+        description="文字起こしの品質",
         choices=[
             discord.OptionChoice("標準（低コスト・推奨）", "standard"),
-            discord.OptionChoice("高精度（話者分離・高コスト）", "high_accuracy"),
+            discord.OptionChoice("高精度（高コスト）", "high_accuracy"),
         ],
         default="standard",
     )
-    async def recording_replay(
-        ctx: discord.ApplicationContext,
-        session_id: str,
-        retranscribe: bool = False,
-        review_only: bool = False,
-        quality: str = "standard",
-    ):
-        if not await _require_operator(ctx, bot):
-            return
-        await ctx.defer(ephemeral=True)
-        try:
-            artifact = await asyncio.to_thread(find_recording_artifact, session_id)
-            job = bot.recording_replays.start(
-                artifact=artifact,
-                target_channel=ctx.channel,
-                retranscribe=retranscribe,
-                transcription_quality=quality,
-                review_only=review_only,
-                review_actor=ctx.author if review_only else None,
-            )
-        except (FileNotFoundError, ValueError, RuntimeError) as exc:
-            await ctx.followup.send(f"開始できません: {exc}", ephemeral=True)
-            return
-        if review_only:
-            message = (
-                f"確認専用ジョブ `{job.id}` を開始しました。"
-                "完了後に不完全であることを明示した文字起こしだけを投稿します。"
-            )
-        else:
-            message = (
-                f"テスト議事録ジョブ `{job.id}` を開始しました。"
-                "完了後にこのチャンネルへ議事録と生文字起こしを投稿します。"
-            )
-        await ctx.followup.send(message, ephemeral=True)
-
-    @group.command(
-        name="partial_minutes",
-        description="中断録音から警告付きの参考議事録を作成する",
-    )
-    @discord.default_permissions(administrator=True)
-    @discord.option("session_id", description="/recording list に表示されたセッションID")
-    @discord.option(
-        "quality",
-        description="通常は標準を選択。重要会議だけ高精度を使用",
-        choices=[
-            discord.OptionChoice("標準（低コスト・推奨）", "standard"),
-            discord.OptionChoice("高精度（話者分離・高コスト）", "high_accuracy"),
-        ],
-        default="standard",
-    )
-    async def recording_partial_minutes(
-        ctx: discord.ApplicationContext,
-        session_id: str,
-        quality: str = "standard",
+    async def recording_review(
+        ctx: discord.ApplicationContext, session_id: str, output: str = "transcript", quality: str = "standard"
     ):
         if not await _require_operator(ctx, bot):
             return
@@ -303,15 +299,15 @@ def register(bot):
                 retranscribe=True,
                 transcription_quality=quality,
                 review_only=True,
-                generate_review_minutes=True,
+                generate_review_minutes=output == "minutes",
                 review_actor=ctx.author,
             )
         except (FileNotFoundError, ValueError, RuntimeError) as exc:
             await ctx.followup.send(f"開始できません: {exc}", ephemeral=True)
             return
         await ctx.followup.send(
-            f"参考議事録ジョブ `{job.id}` を開始しました。"
-            "中断前に保存できた範囲から、警告付き議事録と文字起こしを作成します。"
-            "Drive・Knowledge・検索には登録しません。",
+            f"中断録音の確認ジョブ `{job.id}` を開始しました。結果はこのチャンネルだけに投稿します。",
             ephemeral=True,
         )
+
+    return group

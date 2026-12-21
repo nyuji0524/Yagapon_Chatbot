@@ -276,8 +276,8 @@ def _intro_embed(guild: discord.Guild) -> discord.Embed:
     embed.add_field(
         name="4️⃣ 会議はやがぽんで記録",
         value=(
-            f"VC参加後に `/join`、終了時に `/leave`。成果物は "
-            f"{_channel_mention(guild, '議事録')} にまとまります。"
+            "VC参加後に `/join`、終了時に `/leave`。録音のみの場合は保存後に管理者が `/recording minutes` を実行。議事録の共有先は "
+            f"{_channel_mention(guild, '議事録')} です。"
         ),
         inline=False,
     )
@@ -306,7 +306,7 @@ def _bot_guide_embed(guild: discord.Guild) -> discord.Embed:
     )
     embed.add_field(
         name="🎙️ 会議を記録",
-        value="`/join` → 会議 → `/leave`\n話者精度を上げる場合は `/voiceprint register`",
+        value="`/join` → `/recording status` → `/leave`\n録音のみの場合は管理者が `/recording minutes`。添付は `/recording file`。",
         inline=True,
     )
     embed.add_field(

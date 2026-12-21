@@ -25,7 +25,7 @@ Discordの会話を学習し、RAG（検索拡張生成）で質問に回答。�
 
 ### 声紋による話者識別
 - `/voiceprint register` でVCから10秒間の登録音声を取得し、音質を検証
-- `/minutes` でアップロードした対面・混合音声を登録音声と照合
+- `/recording file` でアップロードした対面・混合音声を登録音声と照合
 - Discord VCの録音は受信トラックのuser_idを確定情報として使い、声紋推定を行わない
 - 十分一致した登録者だけ名前を表示し、未一致話者は `Speaker N` のまま保持
 - 声紋照合は確率的なため、公開前に人が話者ラベルを確認
@@ -91,12 +91,15 @@ Discordの会話を学習し、RAG（検索拡張生成）で質問に回答。�
 | `/backfill [mode] [days] [channel]` | 差分更新（推奨）または指定期間を安全に再構築 |
 | `/ignore` | 現在のチャンネルを学習対象から除外 |
 | `/join <mode> [document_url]` | VCに参加。`drive_set`配下のGoogle Docsを会議資料として任意で紐付け |
-| `/recording_status` | 録音経過時間・受信音声量・トラック数と欠落警告を確認 |
-| `/leave` | VCから退出（議事録生成） |
-| `/recording list` | 再生可能な保存録音・文字起こしを確認（Bot所有者のみ） |
-| `/recording minutes <session_id> [quality]` | 保存録音から議事録を作成。既定は低コスト、重要会議は専用Transcribeも選択可能 |
-| `/recording replay <session_id>` | `/leave` 相当の議事録生成を元データ非破壊で再実行 |
-| `/recording import_drive <drive_url> <title> [quality]` | `/drive_set`配下の録音・動画を取り込み、文字起こし・要約・議事録を生成（管理者のみ） |
+| `/recording status` | 録音経過時間・受信音声量・トラック数と欠落警告を確認 |
+| `/leave` | VC退出。「録音のみ」は保存して終了。「参加者」は議事録も作成 |
+| `/recording list [page]` | このサーバーの録音を新しい順に確認（管理者）。全サーバー表示はBot所有者兼管理者のみ |
+| `/recording minutes <session_id> [quality] [source]` | 保存した音声から文字起こし・議事録を作成（管理者）。文字起こし再利用と別サーバーの音声はBot所有者兼管理者のみ |
+| `/recording file <file> [title]` | Discord添付の音声・動画から作成（100MBまで） |
+| `/recording drive <drive_url> <title> [quality]` | `/drive_set`配下の録音・動画から作成（管理者） |
+| `/recording job <job_id>` | 同一サーバー・同一チャンネルから処理状況を確認（管理者） |
+| `/recording resume <job_id>` | 公開前に中断・失敗した通常ジョブを同じチャンネルで再開（管理者） |
+| `/recording review <session_id> [output] [quality]` | 中断録音の文字起こし、または参考議事録も作成。元のチャンネルのみで実行し、DriveやKnowledgeに登録しない（Bot所有者兼管理者） |
 | `/member sync` | サーバーメンバーをロールから自動登録 |
 | `/member roles` | 役職・担当・学年のロールを分類 |
 | `/member register <name> [@user]` | 呼び名を設定 |
@@ -335,7 +338,7 @@ docker compose up --build
 
 コンテナにはffmpeg、libopus、音声受信用Pycordの固定コミットが含まれる。設定と音声サンプルは`data/`に永続化される。VC録音は`data/recordings/`へPCMと受信順timelineを非バッファ書込みし、既定10秒ごとに全トラックを`fsync`するため、メモリ量を録音時間に依存させずプロセス異常終了時の末尾損失も抑える。逐語文字起こしは議事録とは別に`data/transcripts/`とGoogle Docsへ保存し、同じ場所の`*.provenance.json`に最終文字起こしの完全性と録音経路の健全性を保存する。正常配信・復旧・再処理の成否を問わず、PCM、timeline、セッションmetadataは自動削除せず、明示削除まで再処理可能な状態で保持する。起動時のretention cleanupも録音ディレクトリを変更しない。ディスク空き容量の監視と、確認後の明示的な削除は運用者の責任で行う。
 
-`/recording import_drive`は、同じサーバーで`/drive_set`したフォルダ配下のGoogle Driveファイルだけを受け付ける。録音・動画を一時ダウンロードし、ffmpegで48kHz stereo PCMへストリーム変換しながら通常の耐久録音形式へ保存するため、元ファイルとPCMを同時にメモリへ載せない。既定では1GiB・4時間を上限とし、変換後は通常の再処理経路で文字起こし、要約、議事録、Drive出力を作る。任意の外部URLはSSRFと権限漏えいを避けるため受け付けない。
+`/recording drive`は、同じサーバーで`/drive_set`したフォルダ配下のGoogle Driveファイルだけを受け付ける。録音・動画を一時ダウンロードし、ffmpegで48kHz stereo PCMへストリーム変換しながら通常の耐久録音形式へ保存するため、元ファイルとPCMを同時にメモリへ載せない。既定では1GiB・4時間を上限とし、変換後は通常の再処理経路で文字起こし、要約、議事録、Drive出力を作る。任意の外部URLはSSRFと権限漏えいを避けるため受け付けない。
 
 Discordの音声E2EE（DAVE）は受信準備完了後に録音を開始し、準備前の暗号化packetや復号に失敗したpacketをOpusへ渡さない。一時切断時は既存セッションを終了せず、DAVEを含む受信状態を再確立して同じ耐久録音へ追記する。復旧処理中は「人がいない」判定による自動退出を抑止する。
 
@@ -343,7 +346,7 @@ Discordの音声E2EE（DAVE）は受信準備完了後に録音を開始し、�
 
 プロセスが録音中に強制終了した場合、次回起動時に未完了セッションを`capture_interrupted`へ隔離し、元PCM/timelineを変更せず元VCへ再処理案内を通知する。通常の自動復旧キューには流さないため、途中までの音声が完全な会議として公開されることはない。
 
-`/recording replay`は、保存済み文字起こし、または障害復旧用に残っているPCMを使い、元の録音やオフセットを更新せずに長時間議事録を再生成する。保存済み文字起こしの再利用は完全性provenanceが確認できる場合だけ許可し、不明・不完全ならPCMからの明示的な再文字起こしを要求する。結果は実行先Discordチャンネルと、設定済みの場合はGoogle Driveへ出力する。テスト出力はKnowledgeに自動投稿しない。
+通常は `/join` で「録音のみ」を選び、`/leave` の後に表示されたセッションIDを `/recording minutes` に渡す。IDを忘れた場合は `/recording list` を使う。作成先は実行したチャンネルと設定済みのDrive。旧 replay の通常処理は minutes の source へ、中断録音と旧 partial_minutes は review の output へ統合した。文字起こし再利用にも元音声と完全性の証明が必要。進捗確認・再開には開始時のジョブID（replay-…）を使う。旧ジョブID、API、Driveの重複防止キーは変更しない。
 
 `/leave`の最終文字起こしは既定10分を対話上限とする。上限に達しても録音を失敗扱いで削除せず、PCMと途中経過を保持して常駐の復旧ループへ引き継ぐ。プロセス停止時も全体60秒、音声保存40秒の単一deadline内で先に録音末尾をfsyncし、Dockerの90秒graceを超えて強制終了されないようにする。
 
