@@ -726,6 +726,7 @@ class PersistentPCMSink(Sink):
         resume: bool = False,
         continue_capture: bool = False,
         background_writes: bool = False,
+        previous_sink=None,
     ):
         super().__init__()
         created_at = datetime.now(timezone.utc)
@@ -797,7 +798,14 @@ class PersistentPCMSink(Sink):
         self._timeline_path = self.session_dir / TIMELINE_MANIFEST_NAME
         self._timeline_file = None
         self._timeline_sequence = 0
-        self._timeline_complete = self._prepare_timeline_for_append()
+        self._closed_timeline_stat = None
+        # Only a live handoff can skip validation. After process death the
+        # on-disk metadata alone is never sufficient to trust the append point.
+        if resume and continue_capture and self._can_continue_timeline(previous_sink):
+            self._timeline_sequence = previous_sink._timeline_sequence
+            self._timeline_complete = True
+        else:
+            self._timeline_complete = self._prepare_timeline_for_append()
         self._packet_count = int(existing_metadata.get("packet_count") or 0)
         existing_status = str(existing_metadata.get("status") or "")
         self._capture_integrity_status = (
@@ -931,6 +939,30 @@ class PersistentPCMSink(Sink):
             self._admission_remaining = 0
             self._admission_released = True
 
+    def _can_continue_timeline(self, previous) -> bool:
+        if not (
+            isinstance(previous, PersistentPCMSink)
+            and previous._closed
+            and previous.session_dir == self.session_dir
+            and previous._closed_timeline_stat is not None
+            and previous._timeline_complete
+            and previous._user_bytes == self._user_bytes
+            and previous._timeline_sequence == previous._packet_count
+            and previous._durable_total_bytes == self._total_bytes
+        ):
+            return False
+        try:
+            current = self._timeline_path.stat()
+        except OSError:
+            return False
+        original = previous._closed_timeline_stat
+        return (
+            os.path.samestat(original, current)
+            and original.st_size == current.st_size
+            and original.st_mtime_ns == current.st_mtime_ns
+            and original.st_ctime_ns == current.st_ctime_ns
+        )
+
     def _prepare_timeline_for_append(self) -> bool:
         """Recover the next event id and trim only a crash-truncated tail."""
         if not self._timeline_path.exists():
@@ -943,13 +975,10 @@ class PersistentPCMSink(Sink):
         corrupt_tail_at: int | None = None
         try:
             with self._timeline_path.open("rb+") as source:
-                while True:
-                    line_start = source.tell()
-                    raw_line = source.readline()
-                    if not raw_line:
-                        break
+                for raw_line in source:
+                    line_start = valid_end
                     if not raw_line.strip():
-                        valid_end = source.tell()
+                        valid_end += len(raw_line)
                         continue
                     try:
                         item = json.loads(raw_line)
@@ -970,7 +999,7 @@ class PersistentPCMSink(Sink):
                         break
                     previous_sequence = sequence
                     expected_offsets[user_id] = end
-                    valid_end = source.tell()
+                    valid_end += len(raw_line)
                     needs_newline = not raw_line.endswith(b"\n")
                 if corrupt_tail_at is not None:
                     # Never discard even a malformed source byte without first
@@ -1327,9 +1356,9 @@ class PersistentPCMSink(Sink):
                     "end": end,
                     "received_at_ns": received_at_ns,
                 }
-                self._timeline_file.write(
-                    json.dumps(event, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
-                )
+                encoded = json.dumps(event, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
+                if self._timeline_file.write(encoded) != len(encoded):
+                    raise OSError("short recording manifest write")
                 self._timeline_sequence += 1
             except OSError as exc:
                 # PCM remains the source of truth. The coverage validator will
@@ -1518,6 +1547,7 @@ class PersistentPCMSink(Sink):
                     if not self._timeline_file.closed:
                         self._timeline_file.flush()
                         os.fsync(self._timeline_file.fileno())
+                        self._closed_timeline_stat = os.fstat(self._timeline_file.fileno())
                 except Exception as exc:
                     failures.append(exc)
                 try:
