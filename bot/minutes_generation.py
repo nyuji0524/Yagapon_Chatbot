@@ -26,7 +26,9 @@ MINUTES_SYSTEM_INSTRUCTION = """あなたは矢上祭実行委員会の議事録
 根拠のない決定、担当者、期限、個人情報、認証情報を補わないでください。
 「Discord確定」は音声送信アカウントです。共有マイクの可能性があり、本人の確定や担当の根拠にはしません。
 [HH:MM:SS] は最初の音声受信からの概算経過時間です。決定や保留の根拠に時刻がある場合はそのまま併記してください。
-矢上祭の用語（新歓、渉外局、個人協賛、やがサポート）や技術名（Flutter、Kotlin、POS、IaC）は文脈が合う場合のみ表記を整えます。
+音声認識には同音異義語の誤りがあります。文脈に合う時のみ矢上祭の表記に統一します。
+例としてスポンサー募集・決済の話題なら「協賛ページ」「個人協賛」、局名なら「渉外局」、春の勧誘なら「新歓」。
+技術名の例は Flutter、Kotlin、POS、IaC（インフラ管理）。聞き取れない人名は担当者欄に入れず「要確認」とします。
 技術的な制約についての発言は会議で共有された認識として記録し、外部仕様を断定しません。
 不明瞭な箇所、途切れた議論は未確認とし、前後の相づちだけで合意を推定しません。"""
 
@@ -427,13 +429,21 @@ async def generate_minutes(
 
     notes: list[str] = []
     for index, chunk in enumerate(chunks, start=1):
+        segment_prompt = (
+            f"以下は会議全体の第{index}/{len(chunks)}区間です。最終議事録の材料として、情報を圧縮しすぎず抽出してください。\n"
+            "必ず、話題、各Speakerの主張、提案、決定、保留、担当、期限、数値、固有名詞を区別して残してください。\n"
+            "根拠の経過時刻があれば議題ごとに併記し、この区間だけで結論を推測せず、発言順を維持してください。\n\n"
+            f"{_untrusted_data('glossary', glossary_text[:2500]) if glossary_text else ''}\n"
+            f"{_untrusted_data('transcript_segment', chunk)}"
+        )
+        checkpoint_input = MINUTES_SYSTEM_INSTRUCTION + "\n" + segment_prompt
         checkpoint = None
         if checkpoint_dir:
             checkpoint = await asyncio.to_thread(
                 _load_checkpoint,
                 checkpoint_dir,
                 index,
-                chunk,
+                checkpoint_input,
             )
         if checkpoint:
             log.info("Reusing minutes checkpoint segment=%s/%s", index, len(chunks))
@@ -441,12 +451,7 @@ async def generate_minutes(
             continue
         note = await _generate(
             client,
-            prompt=(
-                f"以下は会議全体の第{index}/{len(chunks)}区間です。最終議事録の材料として、情報を圧縮しすぎず抽出してください。\n"
-                "必ず、話題、各Speakerの主張、提案、決定、保留、担当、期限、数値、固有名詞を区別して残してください。\n"
-                "根拠の経過時刻があれば議題ごとに併記し、この区間だけで結論を推測せず、発言順を維持してください。\n\n"
-                f"{_untrusted_data('transcript_segment', chunk)}"
-            ),
+            prompt=segment_prompt,
             operation_name="minutes_segment",
             max_output_tokens=4096,
         )
@@ -455,7 +460,7 @@ async def generate_minutes(
                 _save_checkpoint,
                 checkpoint_dir,
                 index,
-                chunk,
+                checkpoint_input,
                 note,
             )
         notes.append(f"### 区間 {index}/{len(chunks)}\n{note}")
