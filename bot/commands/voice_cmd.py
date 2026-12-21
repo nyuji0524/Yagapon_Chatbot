@@ -33,8 +33,8 @@ from bot.voice import (
 log = logging.getLogger("yagapon.commands.voice")
 
 
-def register(bot):
-    @bot.slash_command(name="join", description="ボイスチャンネルに参加するぽん！")
+def register(bot, recording_group):
+    @bot.slash_command(name="join", description="ボイスチャンネルで録音・会議・雑談を開始")
     @discord.option(
         "mode",
         description="モードを選ぶぽん",
@@ -209,8 +209,8 @@ def register(bot):
         if voice_mode == VoiceMode.CHAT:
             await session.speak("こんにちはぽん！おしゃべりやがぽんだぽん！何でも話しかけてねぽん！")
 
-    @bot.slash_command(
-        name="recording_status",
+    @recording_group.command(
+        name="status",
         description="録音時間・受信音声量・音声トラック数を確認するぽん",
     )
     async def recording_status_cmd(ctx: discord.ApplicationContext):
@@ -271,7 +271,7 @@ def register(bot):
             ephemeral=True,
         )
 
-    @bot.slash_command(name="leave", description="ボイスチャンネルから退出するぽん！")
+    @bot.slash_command(name="leave", description="通話から退出。録音のみの場合は保存し、議事録は後から作成")
     async def leave_cmd(ctx: discord.ApplicationContext):
         if not await require_registered_member(ctx, bot.config):
             return

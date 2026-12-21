@@ -266,6 +266,13 @@ class ReplayJob:
     drive_transcript_url: str = ""
     stopped_stage: str = ""
 
+    def can_resume(self) -> bool:
+        return (
+            not self.review_only and self.retranscribe
+            and self.status in {"interrupted", "failed"}
+            and self.stopped_stage in {"queued", "preparing", "transcribing", "generating_minutes"}
+        )
+
     def public_dict(self) -> dict:
         value = asdict(self)
         value["minutes_saved"] = bool(value.pop("minutes_path"))
@@ -828,10 +835,7 @@ class RecordingReplayManager:
             or job.target_channel_id != target_channel.id
         ):
             raise ValueError("このチャンネルで再開できるジョブが見つかりません")
-        if job.review_only or not job.retranscribe or (
-            job.status not in {"interrupted", "failed"}
-            or job.stopped_stage not in {"queued", "preparing", "transcribing", "generating_minutes"}
-        ):
+        if not job.can_resume():
             raise ValueError("公開前に中断・失敗した通常ジョブだけ再開できます")
         if (artifact.session_id, artifact.source_guild_id) != (job.source_session_id, job.source_guild_id):
             raise ValueError("元の録音を確認できません")
@@ -962,7 +966,7 @@ class RecordingReplayManager:
                     heading = "⚠️ 中断録音の確認用文字起こしを開始します。"
                     method = "不完全PCMの確認専用"
             else:
-                heading = "🧪 長時間録音のテスト議事録生成を開始します。"
+                heading = "📝 保存した録音から議事録を作成します。"
                 method = (
                     "PCMから再文字起こし"
                     if job.retranscribe
@@ -982,7 +986,7 @@ class RecordingReplayManager:
                     save_external_transcript,
                     job.target_guild_id,
                     job.id,
-                    f"テスト再生 - {artifact.channel_name}",
+                    artifact.channel_name,
                     transcript,
                     mode="recording-replay",
                     transcript_complete=True,
@@ -999,7 +1003,7 @@ class RecordingReplayManager:
                     artifact.source_guild_id,
                     SimpleNamespace(
                         id=0,
-                        name=f"テスト再生 - {artifact.channel_name}",
+                        name=artifact.channel_name,
                         guild=SimpleNamespace(id=artifact.source_guild_id),
                     ),
                     VoiceMode.LISTEN,
@@ -1159,7 +1163,7 @@ class RecordingReplayManager:
             minutes = await generate_minutes(
                 new_genai_client(os.environ.get("GOOGLE_API_KEY", "")),
                 transcript,
-                title=f"テスト再生 - {artifact.channel_name}",
+                title=artifact.channel_name,
                 glossary_text=self.bot.config.get_glossary_text(artifact.source_guild_id),
                 speaker_roster=self.bot._build_members_info(artifact.source_guild_id),
                 meeting_date=display_meeting_date(artifact.started_at or None),
@@ -1185,7 +1189,7 @@ class RecordingReplayManager:
             from bot.commands.voice_cmd import _summarize_minutes
             from bot.gdrive import upload_minutes, upload_transcript
 
-            title = f"[テスト] {artifact.channel_name} {artifact.session_id}"
+            title = artifact.channel_name
             drive_session_id = _drive_session_id(artifact, job.target_guild_id)
             publish_batch = asyncio.gather(
                 upload_transcript(
@@ -1257,7 +1261,7 @@ class RecordingReplayManager:
             )
 
             embed = discord.Embed(
-                title=f"🧪 テスト議事録 - {artifact.channel_name}",
+                title=f"📝 議事録 - {artifact.channel_name}",
                 description=summary[:4096],
                 color=discord.Color.green(),
             )
@@ -1340,7 +1344,7 @@ class RecordingReplayManager:
             if not isinstance(exc, UnsafeRecordingPublication):
                 try:
                     await target_channel.send(
-                        f"❌ テスト議事録の生成に失敗しました。\n"
+                        f"❌ 録音の処理に失敗しました。\n"
                         f"ジョブ: `{job.id}` / 失敗段階: `{failed_stage}` / 種別: `{type(exc).__name__}`",
                         silent=True,
                     )

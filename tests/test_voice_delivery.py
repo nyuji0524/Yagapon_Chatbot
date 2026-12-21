@@ -315,13 +315,14 @@ def _registered_voice_commands():
 
             return decorate
 
-    voice_cmd.register(Bot())
+    bot = Bot()
+    voice_cmd.register(bot, SimpleNamespace(command=bot.slash_command))
     return commands
 
 
 @pytest.mark.asyncio
 async def test_recording_status_reports_wall_audio_and_track_counts(monkeypatch):
-    command = _registered_voice_commands()["recording_status"]
+    command = _registered_voice_commands()["status"]
     channel = SimpleNamespace(id=10)
     member = SimpleNamespace(
         id=42,
@@ -364,7 +365,7 @@ async def test_recording_status_reports_wall_audio_and_track_counts(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_recording_status_keeps_prior_capture_gap_visible(monkeypatch):
-    command = _registered_voice_commands()["recording_status"]
+    command = _registered_voice_commands()["status"]
     channel = SimpleNamespace(id=10)
     member = SimpleNamespace(id=42, voice=SimpleNamespace(channel=channel))
     ctx = SimpleNamespace(

@@ -1,5 +1,5 @@
 """
-/minutes - 音声ファイルから議事録を作成（声紋による話者識別付き）
+/recording file - 音声ファイルから議事録を作成（声紋による話者識別付き）
 対面会議の録音ファイルをアップロードして議事録を生成する
 """
 
@@ -33,8 +33,8 @@ AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".webm", ".mp4", ".flac", ".
 MAX_FILE_SIZE = 100 * 1024 * 1024  # 100MB
 
 
-def register(bot):
-    @bot.slash_command(name="minutes", description="音声ファイルから議事録を作成するぽん！")
+def register(bot, group):
+    @group.command(name="file", description="添付した音声・動画ファイルから議事録を作成（100MBまで）")
     @discord.option("file", description="会議の録音ファイル", type=discord.Attachment)
     @discord.option("title", description="議事録のタイトル（省略可）", required=False, default="")
     async def minutes_cmd(ctx: discord.ApplicationContext, file: discord.Attachment, title: str = ""):
