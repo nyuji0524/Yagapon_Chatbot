@@ -1595,3 +1595,29 @@ def test_unfinished_delivery_is_stale_not_normally_recoverable(
 
     quarantine_stale_recording(stale[0])
     assert find_recoverable_recordings() == []
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_live_handoff_skips_rescan_only_when_closed_manifest_is_unchanged(tmp_path, monkeypatch, changed):
+    old = PersistentPCMSink(1, "vc", "listen", session_dir=tmp_path)
+    for _ in range(100):
+        old.write(b"abcd", 42)
+    old.cleanup()
+    if changed:
+        with old._timeline_path.open("ab") as tail:
+            tail.write(b'{"v":')
+    scans = []
+    scan = PersistentPCMSink._prepare_timeline_for_append
+
+    def track_scan(self):
+        scans.append(True)
+        return scan(self)
+
+    monkeypatch.setattr(PersistentPCMSink, "_prepare_timeline_for_append", track_scan)
+    new = PersistentPCMSink(1, "vc", "listen", session_dir=tmp_path, resume=True,
+                            continue_capture=True, previous_sink=old)
+    new.write(b"efgh", 42)
+    new.cleanup()
+    assert bool(scans) is changed
+    assert [json.loads(line)["sequence"] for line in old._timeline_path.read_text().splitlines()] == list(range(101))
+    assert (tmp_path / "user-42.pcm").read_bytes() == b"abcd" * 100 + b"efgh"

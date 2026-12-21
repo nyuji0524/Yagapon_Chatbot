@@ -278,3 +278,17 @@ def test_notification_summary_is_never_labelled_as_full_minutes():
     assert failure.startswith(f"{NOTIFICATION_SUMMARY_HEADER}\n")
     assert "全文の議事録を確認" in failure
     assert "..." not in failure
+
+
+@pytest.mark.asyncio
+async def test_low_signal_review_text_not_used_for_minutes():
+    generated = AsyncMock(return_value=SimpleNamespace(text="# 議事録"))
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generated)))
+    await generate_minutes(
+        client,
+        "[00:01:20] [Discord確定: A]: [低音量・要確認] 混入した広告\n[00:01:21] [Discord確定: B]: 実際の議題",
+    )
+    prompt = generated.await_args.kwargs["contents"]
+    assert "混入した広告" not in prompt
+    assert "実際の議題" in prompt
+    assert "低音量" in prompt

@@ -2439,21 +2439,21 @@ async def test_final_reprocess_replaces_incremental_transcript_only_after_full_s
     session._voiceprint_paths = {"中山": "/data/voiceprints/nakayama.wav"}
     session._transcribe_audio = AsyncMock(
         side_effect=[
-            "中山: 確定A\nSpeaker 1: 同じ端末の別話者",
-            "Speaker 1: 確定B",
+            "確定A",
+            "確定B",
         ]
     )
 
     assert await session._reprocess_complete_recording() is True
 
     assert session.transcript == [
-        "[Discord確定: member-10 / 声紋: 中山]: 確定A\n[Discord確定: member-10 / Speaker 1]: 同じ端末の別話者",
-        "[Discord確定: member-20 / Speaker 2]: 確定B",
+        "[Discord確定: member-10]: 確定A",
+        "[Discord確定: member-20]: 確定B",
     ]
     assert session._last_audio_len == {10: 5, 20: 6}
     assert session._transcription_failed is False
     assert all(
-        call.kwargs["prefer_dedicated"] is False and call.kwargs["diarization"] is True
+        call.kwargs["prefer_dedicated"] is False and call.kwargs["diarization"] is False
         for call in session._transcribe_audio.await_args_list
     )
     assert session.recording_sink.checkpoint.call_args.kwargs["final_reprocess_strategy"] == "legacy-per-user"
@@ -2504,8 +2504,8 @@ async def test_final_reprocess_coalesces_interleaved_packets_by_speaker(tmp_path
         b"b" * 4_000,
     ]
     assert session.transcript == [
-        "[Discord確定: member-10]: Aの発言",
-        "[Discord確定: member-20]: Bの発言",
+        "[00:00:00] [Discord確定: member-10]: Aの発言",
+        "[00:00:00] [Discord確定: member-20]: Bの発言",
     ]
     assert session._last_audio_len == {10: 8_000, 20: 4_000}
     session._checkpoint_state.assert_awaited_once_with(
@@ -2578,9 +2578,12 @@ async def test_timeline_batch_preserves_cross_track_turn_order_without_false_ide
 
     assert await session._reprocess_complete_recording() is True
 
-    assert session._transcribe_audio.await_args.args[0] == bytes(range(10))
+    calls = session._transcribe_audio.await_args_list
+    assert [call.args[0] for call in calls] == [bytes(range(0, 10, 2)), bytes(range(1, 10, 2))]
+    assert all(call.kwargs["diarization"] is False for call in calls)
     assert session.transcript == [
-        "[Discord混合: member-10 / member-20 / Speaker 1]: 時系列どおり"
+        "[Discord確定: member-10]: 時系列どおり",
+        "[Discord確定: member-20]: 時系列どおり",
     ]
     assert session._last_audio_len == {10: 9, 20: 10}
 
@@ -3037,3 +3040,66 @@ async def test_uploaded_minutes_does_not_retry_quota_errors(monkeypatch):
 
     assert result is None
     assert transcribe.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_reopen_waits_for_original_worker_and_retries_only_completed_io_errors(monkeypatch):
+    session = VoiceSession(SimpleNamespace(), 1, SimpleNamespace(), VoiceMode.LISTEN)
+    session.is_active = True
+    sink = object()
+    attempts = []
+
+    def constructor():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OSError("transient")
+        return sink
+
+    monkeypatch.setattr(voice, "PersistentPCMSink", constructor)
+    assert await session._open_replacement_sink(timeout=0.01) is sink
+    assert len(attempts) == 2
+    assert not session._sink_io_stalled
+
+
+@pytest.mark.asyncio
+async def test_account_retry_rebases_timestamps_and_keeps_speaker(monkeypatch):
+    monkeypatch.setattr(voice, "FINAL_REPROCESS_MIN_SPLIT_BYTES", 4000)
+    session = VoiceSession(SimpleNamespace(), 1, SimpleNamespace(), VoiceMode.LISTEN)
+    session._transcribe_audio = AsyncMock(side_effect=["や、" * 250, "[00:01] 前", "[00:02] 後"])
+    result = await session._transcribe_final_chunk(bytes(192000 * 10), "A", prefer_dedicated=False, account=True)
+    assert result == ["[00:01] 前", "[00:07] 後"]
+    assert all(not call.kwargs["diarization"] for call in session._transcribe_audio.await_args_list)
+
+
+def test_account_times_recover_pauses_and_interleave():
+    from bot.account_audio import BPS, batches, timeline_lines
+
+    def part(uid, t):
+        return SimpleNamespace(user_id=uid, start=0, end=BPS * 3, received_at_ns=(t+1)*10**9)
+
+    a, b = batches([part(1, 0), part(2, 7), part(1, 11)], BPS * 10)
+    rows = list(timeline_lines(a, ["[00:00] first\n[00:04] third"], "A", 10**9))
+    rows.extend(timeline_lines(b, ["[00:01] second"], "B", 10**9))
+    assert [line for _, line in sorted(rows)] == [
+        "[00:00:00] [A]: first", "[00:00:08] [B]: second", "[00:00:12] [A]: third",
+    ]
+
+
+def test_signal_check_uses_both_stereo_channels_and_preserves_review_text():
+    from bot.account_audio import BPS, timeline_lines, weak_signal
+
+    assert weak_signal(bytes(10 * BPS))
+    assert not weak_signal(b"\0\0\0\x02" * (10 * BPS // 4))
+    parts = [SimpleNamespace(start=0, end=10*BPS, received_at_ns=10**9)]
+    rows = list(timeline_lines(parts, ["[00:01] 不確かな内容"], "A", 10**9, review=True))
+    assert rows == [(1, "[00:00:01] [A]: [低音量・要確認] 不確かな内容")]
+
+
+@pytest.mark.asyncio
+async def test_late_callback_cannot_mark_new_generation_interrupted():
+    session = VoiceSession(SimpleNamespace(), 1, SimpleNamespace(), VoiceMode.LISTEN)
+    session.is_active = True
+    session.recording_sink = object()
+    session._restart_recording_locked = AsyncMock()
+    await session._restart_recording(object())
+    session._restart_recording_locked.assert_not_called()

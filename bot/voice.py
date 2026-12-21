@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import discord
 from google import genai
 
+from bot import account_audio
 from bot.ai_completion import IncompleteModelOutput
 from bot.ai_models import generation_config, log_usage, response_model
 from bot.ai_retry import RateLimitCircuitBreaker, RateLimitExceeded, new_genai_client
@@ -450,7 +451,6 @@ class VoiceSession:
         *,
         diarized: bool,
         chunk_id: int | None = None,
-        track_label_override: str | None = None,
     ) -> str:
         """Map diarization labels under the certain Discord-track identity.
 
@@ -462,7 +462,7 @@ class VoiceSession:
         nested below the Discord track so a shared account is never mistaken for
         a Discord-verified person identity.
         """
-        track_label = track_label_override or self._speaker_label(user_id)
+        track_label = self._speaker_label(user_id)
         if not diarized:
             return f"[{track_label}]: {text}"
         pattern = re.compile(r"(?im)^\s*\[?(?:speaker|spk)[ _-]?(\d+)\]?\s*[:：]\s*")
@@ -480,11 +480,7 @@ class VoiceSession:
             self._diarization_chunk_sequence += 1
             chunk_id = self._diarization_chunk_sequence
 
-        label_scope = (
-            f"mixed:{chunk_id}"
-            if track_label_override is not None
-            else str(user_id)
-        )
+        label_scope = str(user_id)
 
         def replace(match: re.Match) -> str:
             key = f"{label_scope}:{chunk_id}:{int(match.group(1))}"
@@ -726,7 +722,41 @@ class VoiceSession:
 
     async def _restart_recording(self, stopped_sink):
         async with self._receiver_recovery_lock:
+            if self.recording_sink is not stopped_sink or self._intentional_stop or not self.is_active:
+                return
             return await self._restart_recording_locked(stopped_sink)
+
+    async def _open_replacement_sink(self, *args, timeout, **kwargs):
+        """Wait for a slow handoff without ever starting competing writers."""
+        started = time.monotonic()
+
+        async def construct():
+            for attempt in range(2):
+                try:
+                    return await self._run_sink_worker(PersistentPCMSink, *args, timeout=None, **kwargs)
+                except OSError:
+                    if attempt or not self.is_active or self._intentional_stop:
+                        raise
+                    await asyncio.sleep(0.5)
+
+        task = asyncio.create_task(construct())
+        try:
+            done, _ = await asyncio.wait({task}, timeout=timeout)
+            if not done:
+                log.warning("Slow voice archive reopen guild=%s; waiting for same worker", self.guild_id)
+                done, _ = await asyncio.wait({task}, timeout=max(timeout, 30))
+            if not done:
+                self._sink_io_stalled = True
+                raise TimeoutError("voice archive reopen stalled")
+            log.info("Voice archive reopened guild=%s seconds=%.3f", self.guild_id, time.monotonic() - started)
+            return task.result()
+        except (TimeoutError, asyncio.CancelledError):
+            def cleanup_late(result):
+                if not result.cancelled() and result.exception() is None:
+                    asyncio.create_task(self._run_sink_worker(result.result().cleanup))
+
+            task.add_done_callback(cleanup_late)
+            raise
 
     async def _restart_recording_locked(self, stopped_sink):
         """録音を再開"""
@@ -774,8 +804,7 @@ class VoiceSession:
             if not self.voice_client.is_recording():
                 if not self.recording_sink or self.recording_sink is not stopped_sink:
                     return
-                replacement_sink = await self._run_sink_worker(
-                    PersistentPCMSink,
+                replacement_sink = await self._open_replacement_sink(
                     self.guild_id,
                     self.channel.name,
                     self.mode.value,
@@ -785,6 +814,7 @@ class VoiceSession:
                     category_id=getattr(self.channel, "category_id", None),
                     category_name=getattr(getattr(self.channel, "category", None), "name", ""),
                     session_dir=self.recording_sink.session_dir,
+                    previous_sink=stopped_sink,
                     resume=True,
                     continue_capture=True,
                 )
@@ -811,12 +841,14 @@ class VoiceSession:
                         or voice_client.is_recording()
                     ):
                         return
+                    await self._wait_for_dave_ready(voice_client)
+                    if not self.is_active or self._intentional_stop or self.voice_client is not voice_client:
+                        return
                     self.recording_sink = replacement_sink
                     replacement_adopted = True
                     # This event may have been set by an earlier receiver. The
                     # next normal stop must wait for the new receiver's tail.
                     self._recording_done.clear()
-                    await self._wait_for_dave_ready(voice_client)
                     voice_client.start_recording(
                         replacement_sink,
                         self._recording_finished,
@@ -1306,7 +1338,12 @@ class VoiceSession:
         )
         while self.is_active:
             self._heartbeat_recording_priority()
+            expected = time.monotonic() + CAPTURE_MONITOR_INTERVAL
             await asyncio.sleep(CAPTURE_MONITOR_INTERVAL)
+            lag = time.monotonic() - expected
+            if lag > 2:
+                log.warning("Voice monitor event loop delay guild=%s seconds=%.2f sink_workers=%s",
+                            self.guild_id, lag, self._sink_worker_count())
             try:
                 if not await self._capture_connection_is_healthy():
                     return
@@ -1359,6 +1396,10 @@ class VoiceSession:
             await asyncio.sleep(interval)
             if not self.is_active:
                 return
+            if self._receiver_recovery_lock.locked():
+                # The outgoing writer is being drained and fsynced by cleanup.
+                # Do not overwrite the replacement's metadata with its state.
+                continue
             sink = self.recording_sink
             if sink is None:
                 return
@@ -1463,6 +1504,7 @@ class VoiceSession:
                 ),
             )
             replacement = None
+            new_client = None
             replacement_adopted = False
             try:
                 if current is not None:
@@ -1481,12 +1523,7 @@ class VoiceSession:
                     old_sink.cleanup,
                     timeout=timeout,
                 )
-                new_client = await asyncio.wait_for(
-                    self.channel.connect(reconnect=True),
-                    timeout=timeout,
-                )
-                replacement = await self._run_sink_worker(
-                    PersistentPCMSink,
+                replacement = await self._open_replacement_sink(
                     self.guild_id,
                     self.channel.name,
                     self.mode.value,
@@ -1500,8 +1537,15 @@ class VoiceSession:
                         "",
                     ),
                     session_dir=old_sink.session_dir,
+                    previous_sink=old_sink,
                     resume=True,
                     continue_capture=True,
+                )
+                if not self.is_active or self._intentional_stop:
+                    return False
+                new_client = await asyncio.wait_for(
+                    self.channel.connect(reconnect=True),
+                    timeout=timeout,
                 )
                 await self._run_sink_worker(
                     replacement.mark,
@@ -1512,16 +1556,14 @@ class VoiceSession:
                     voice_reconnected_at=datetime.now(timezone.utc).isoformat(),
                 )
                 if not self.is_active or self._intentional_stop:
-                    await asyncio.wait_for(
-                        new_client.disconnect(force=True),
-                        timeout=min(10.0, timeout),
-                    )
+                    return False
+                await self._wait_for_dave_ready(new_client)
+                if not self.is_active or self._intentional_stop or self.recording_sink is not old_sink:
                     return False
                 self.voice_client = new_client
                 self.recording_sink = replacement
                 replacement_adopted = True
                 self._recording_done.clear()
-                await self._wait_for_dave_ready(new_client)
                 new_client.start_recording(
                     replacement,
                     self._recording_finished,
@@ -1545,6 +1587,11 @@ class VoiceSession:
                 )
                 return False
             finally:
+                if new_client is not None and not replacement_adopted:
+                    try:
+                        await asyncio.wait_for(new_client.disconnect(force=True), timeout=min(10.0, timeout))
+                    except Exception:
+                        log.warning("Could not disconnect unused reconnect client guild=%s", self.guild_id)
                 if replacement is not None and not replacement_adopted:
                     try:
                         await self._run_sink_worker(
@@ -2858,8 +2905,8 @@ class VoiceSession:
         speaker turns and turns separated by a real pause keep their order.
         Recordings made before that manifest
         existed use the lossless per-user fallback. Each Discord stream remains
-        a certain parent identity while diarization and registered voiceprints
-        distinguish real speakers sharing that account. The draft is replaced
+        a certain identity. Only single-account recordings use voiceprints
+        and diarization for a potentially shared microphone. The draft is replaced
         atomically only when every chunk succeeds, so a 429 never destroys the
         usable incremental transcript or its source audio.
         """
@@ -2888,13 +2935,14 @@ class VoiceSession:
                         "YAGAPON_FINAL_REPROCESS_IO_TIMEOUT_SECONDS",
                         FINAL_REPROCESS_IO_TIMEOUT_SECONDS,
                     ),
-                    max_bytes=FINAL_REPROCESS_CHUNK_BYTES,
+                    max_bytes=min(FINAL_REPROCESS_CHUNK_BYTES, account_audio.MAX_BATCH_BYTES),
                 )
             except Exception:
                 # PCM remains authoritative. A manifest read error must not omit
                 # audio; process all per-user files through the legacy path.
                 log.exception("Could not load receive timeline; using PCM fallback")
 
+        source_count = 0
         batch_timeline_turns = False
         if timeline_segments:
             # Natural conversation contains frequent pauses. Treating every
@@ -2925,34 +2973,24 @@ class VoiceSession:
 
         strategy = "receive-timeline"
         if timeline_segments is not None:
+            account_mode = source_count > 1
+            timed_lines = []
+            origin = getattr(timeline_segments[0], "received_at_ns", 0)
             if batch_timeline_turns:
-                strategy = "receive-timeline-batched"
-                timeline_batches = []
-                batch = []
-                batch_bytes = 0
-                for segment in timeline_segments:
-                    segment_bytes = segment.end - segment.start
-                    if batch and batch_bytes + segment_bytes > FINAL_REPROCESS_CHUNK_BYTES:
-                        timeline_batches.append(batch)
-                        batch = []
-                        batch_bytes = 0
-                    batch.append(segment)
-                    batch_bytes += segment_bytes
-                if batch:
-                    timeline_batches.append(batch)
+                strategy = "receive-timeline-account" if account_mode else "receive-timeline-batched"
+                limit = FINAL_REPROCESS_CHUNK_BYTES
+                if account_mode:
+                    limit = min(limit, account_audio.MAX_BATCH_BYTES)
+                timeline_batches = account_audio.batches(timeline_segments, limit)
             else:
                 timeline_batches = [[segment] for segment in timeline_segments]
 
             for segments in timeline_batches:
                 try:
-                    audio_parts = [
-                        await self._run_sink_worker(
-                            read_timeline_audio,
-                            segment,
-                            timeout=10.0,
-                        )
-                        for segment in segments
-                    ]
+                    audio_bytes = await self._run_sink_worker(
+                        account_audio.read_batch, read_timeline_audio, segments,
+                        timeout=FINAL_REPROCESS_IO_TIMEOUT_SECONDS,
+                    )
                 except Exception:
                     self._diarized_speaker_labels = previous_diarized_labels
                     self._diarization_chunk_sequence = previous_chunk_sequence
@@ -2963,26 +3001,20 @@ class VoiceSession:
                     )
                     log.exception("Could not read PCM referenced by receive timeline")
                     return False
-                audio_bytes = b"".join(audio_parts)
-                user_ids = list(dict.fromkeys(segment.user_id for segment in segments))
-                user_id = user_ids[0]
-                track_label_override = None
-                if len(user_ids) == 1:
-                    speaker = self._speaker_label(user_id)
-                else:
-                    names = [
-                        self._speaker_label(item).removeprefix("Discord確定: ")
-                        for item in user_ids[:8]
-                    ]
-                    if len(user_ids) > len(names):
-                        names.append(f"ほか{len(user_ids) - len(names)}トラック")
-                    track_label_override = f"Discord混合: {' / '.join(names)}"
-                    speaker = track_label_override
+                user_id = segments[0].user_id
+                speaker = self._speaker_label(user_id)
                 texts = await self._transcribe_final_chunk(
                     audio_bytes,
                     speaker,
                     prefer_dedicated=self._prefer_dedicated_final_transcription(),
+                    account=account_mode,
                 )
+                review = (
+                    account_mode and texts is not None
+                    and sum(map(len, texts)) < len(audio_bytes) / account_audio.BPS * 2
+                    and await asyncio.to_thread(account_audio.weak_signal, audio_bytes)
+                )
+                del audio_bytes
                 if texts is None:
                     self._diarized_speaker_labels = previous_diarized_labels
                     self._diarization_chunk_sequence = previous_chunk_sequence
@@ -2997,6 +3029,9 @@ class VoiceSession:
                         offsets.get(segment.user_id, 0),
                         segment.end,
                     )
+                if account_mode:
+                    timed_lines.extend(account_audio.timeline_lines(segments, texts, speaker, origin, review=review))
+                    continue
                 for text in texts:
                     if text.strip():
                         formatted_chunk_id += 1
@@ -3006,10 +3041,12 @@ class VoiceSession:
                                 text,
                                 diarized=True,
                                 chunk_id=formatted_chunk_id,
-                                track_label_override=track_label_override,
                             )
                         )
+            if account_mode:
+                final_transcript = [line for _, line in sorted(timed_lines, key=lambda item: item[0])]
         else:
+            account_mode = False
             strategy = "legacy-per-user"
             log.warning(
                 "Receive timeline unavailable; using lossless per-user fallback session=%s",
@@ -3028,12 +3065,14 @@ class VoiceSession:
                 if not chunks:
                     break
                 progressed = False
+                account_mode = account_mode or len(chunks) > 1
                 for user_id, (audio_bytes, next_offset) in chunks.items():
                     speaker = self._speaker_label(user_id)
                     texts = await self._transcribe_final_chunk(
                         audio_bytes,
                         speaker,
                         prefer_dedicated=self._prefer_dedicated_final_transcription(),
+                        account=account_mode,
                     )
                     if texts is None:
                         self._diarized_speaker_labels = previous_diarized_labels
@@ -3046,6 +3085,12 @@ class VoiceSession:
                         return False
                     offsets[user_id] = next_offset
                     progressed = True
+                    if account_mode:
+                        final_transcript.extend(
+                            f"[{speaker}]: {account_audio.STAMP.sub('', line)}"
+                            for text in texts for line in text.splitlines() if line.strip()
+                        )
+                        continue
                     for text in texts:
                         if text.strip():
                             formatted_chunk_id += 1
@@ -3082,16 +3127,21 @@ class VoiceSession:
         return True
 
     async def _transcribe_final_chunk(
-        self, audio: bytes, speaker: str, *, prefer_dedicated: bool,
+        self, audio: bytes, speaker: str, *, prefer_dedicated: bool, account: bool = False,
     ) -> list[str] | None:
+        from functools import partial
+
         from bot.recording_replay import ReadOnlyReplaySink
 
+        transcribe = partial(self._transcribe_final_audio, account=True) if account else self._transcribe_final_audio
+        if account:
+            speaker = "account-v2-" + speaker
         if isinstance(self.recording_sink, ReadOnlyReplaySink):
             return await self.recording_sink.transcribe_chunk(
                 audio, speaker, prefer_dedicated=prefer_dedicated,
-                transcribe=self._transcribe_final_audio,
+                transcribe=transcribe,
             )
-        return await self._transcribe_final_audio(audio, speaker, prefer_dedicated=prefer_dedicated)
+        return await transcribe(audio, speaker, prefer_dedicated=prefer_dedicated)
 
     async def _transcribe_final_audio(
         self,
@@ -3100,8 +3150,9 @@ class VoiceSession:
         *,
         prefer_dedicated: bool,
         split_depth: int = 0,
+        account: bool = False,
     ) -> list[str] | None:
-        """Transcribe final PCM, splitting only output-truncated requests.
+        """Split truncated, anomalously repetitive or unexpectedly empty STT.
 
         Dense long-form speech can exceed the model's output token limit even
         when the input audio remains below the upload-size limit. Retrying the
@@ -3113,19 +3164,22 @@ class VoiceSession:
         text = await self._transcribe_audio(
             audio_bytes,
             speaker_name,
-            diarization=True,
+            diarization=not account,
             prefer_dedicated=prefer_dedicated,
         )
+        if text and account_audio.repetitive(text):
+            self._last_transcription_incomplete_reason = "REPETITION"
+            text = None
         if text is not None:
             return [text]
-        if self._last_transcription_incomplete_reason != "MAX_TOKENS":
+        if self._last_transcription_incomplete_reason not in ("MAX_TOKENS", "REPETITION", "EMPTY_OUTPUT_WITH_AUDIO"):
             return None
         if (
             split_depth >= FINAL_REPROCESS_MAX_SPLIT_DEPTH
             or len(audio_bytes) < FINAL_REPROCESS_MIN_SPLIT_BYTES * 2
         ):
             log.error(
-                "Transcription remains output-truncated at minimum split "
+                "Unusable transcription at minimum split "
                 "guild=%s speaker=%s bytes=%s depth=%s",
                 self.guild_id,
                 speaker_name,
@@ -3140,7 +3194,7 @@ class VoiceSession:
         if midpoint <= 0 or midpoint >= len(audio_bytes):
             return None
         log.warning(
-            "Splitting output-truncated final transcription "
+            "Splitting unusable final transcription "
             "guild=%s speaker=%s bytes=%s depth=%s",
             self.guild_id,
             speaker_name,
@@ -3152,6 +3206,7 @@ class VoiceSession:
             speaker_name,
             prefer_dedicated=prefer_dedicated,
             split_depth=split_depth + 1,
+            account=account,
         )
         if left is None:
             return None
@@ -3160,9 +3215,12 @@ class VoiceSession:
             speaker_name,
             prefer_dedicated=prefer_dedicated,
             split_depth=split_depth + 1,
+            account=account,
         )
         if right is None:
             return None
+        if account:
+            right = account_audio.shifted(right, midpoint // account_audio.BPS)
         return [*left, *right]
 
     def _prefer_dedicated_final_transcription(self) -> bool:
@@ -3338,6 +3396,7 @@ class VoiceSession:
                             mime_type="audio/wav",
                             display_name=f"vc-{speaker_name}",
                             custom_vocabulary=vocabulary,
+                            account_timing=speaker_name.startswith("account-v2-"),
                             diarization=diarization,
                             # Short interactive modes can create many requests.
                             # Reserve dedicated STT for long-form minutes.

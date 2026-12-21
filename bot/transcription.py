@@ -95,12 +95,18 @@ def _require_transcription_text(
     return normalized
 
 
-def _fallback_prompt(*, diarization: bool, custom_vocabulary: list[str] | None) -> str:
+def _fallback_prompt(*, diarization: bool, custom_vocabulary: list[str] | None, account_timing: bool = False) -> str:
     instructions = [
         "この音声を日本語で逐語的に文字起こししてください。",
         "要約や説明、Markdownのコードブロックは付けず、発話内容だけを返してください。",
         "聞き取れない箇所は推測で補わず、[聞き取り不能] と記載してください。",
     ]
+    if account_timing:
+        instructions.append(
+            "単一Discordアカウントの音声。話者名不要。発言ごとに改行し、各行頭に音声先頭からの"
+            "開始時刻 [MM:SS] を付ける。長い発言も約10秒ごとに区切る。無音や雑音を言葉にしない。"
+            "日本語の単語間に空白を入れない。文脈が合う場合の表記例は矢上祭、企画長、個人協賛、POS、IaC、Firebase。"
+        )
     if diarization:
         instructions.append(
             "話者が変わるたびに Speaker 1:、Speaker 2: のような匿名ラベルを付け、"
@@ -150,6 +156,7 @@ async def transcribe_audio(
     custom_vocabulary: list[str] | None = None,
     prefer_dedicated: bool = True,
     voiceprint_paths: dict[str, str] | None = None,
+    account_timing: bool = False,
 ) -> str:
     """音声を一時アップロードし、専用STTまたはFlashで文字起こしする。"""
     uploaded = None
@@ -325,6 +332,7 @@ async def transcribe_audio(
                     _fallback_prompt(
                         diarization=diarization,
                         custom_vocabulary=custom_vocabulary,
+                        account_timing=account_timing,
                     ),
                     types.Part.from_uri(file_uri=uploaded.uri, mime_type=mime_type),
                 ]
